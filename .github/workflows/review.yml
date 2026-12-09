@@ -80,7 +80,7 @@ jobs:
       REPO: ${{ github.repository }}
       CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
     steps:
-      - name: Dispatch gate-only check for approvable PRs and review for Dependabot PRs
+      - name: Dispatch gate-only check for approvable PRs and review for missed/Dependabot PRs
         run: |
           set -euo pipefail
           gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
@@ -90,7 +90,9 @@ jobs:
                   nodes {
                     number
                     isDraft
+                    updatedAt
                     author { login }
+                    headRepository { nameWithOwner }
                     reviewThreads(first: 100) { totalCount nodes { isResolved } }
                     latestOpinionatedReviews(first: 100) { nodes { author { login } state } }
                     commits(last: 1) { nodes { commit { status { context(name: "AI review passed") { state } } } } }
@@ -109,16 +111,22 @@ jobs:
             echo "Dispatching gate-only check for PR #$pr"
             gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$pr" -f mode=gate-only < /dev/null
           done < gate_prs.txt
-          jq -r '.data.repository.pullRequests.nodes[]
+          cutoff=$(( $(date +%s) - 180 ))
+          jq -r --arg repo "$REPO" --argjson cutoff "$cutoff" '
+            .data.repository.pullRequests.nodes[]
             | select(.isDraft | not)
-            | select(.author.login == "dependabot")
             | select(.commits.nodes[0].commit.status.context == null)
-            | .number' prs.json > dependabot_prs.txt
+            | select(
+                (.author.login // "") == "dependabot" or
+                ((.headRepository.nameWithOwner // "") == $repo and
+                  ((.updatedAt | fromdateiso8601) <= $cutoff))
+              )
+            | .number' prs.json > review_prs.txt
           while read -r pr; do
             [ -n "$pr" ] || continue
-            echo "Dispatching AI review for Dependabot PR #$pr"
+            echo "Dispatching AI review for PR #$pr"
             gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$pr" -f mode=review < /dev/null
-          done < dependabot_prs.txt
+          done < review_prs.txt
 
   prepare:
     name: Prepare AI review

@@ -4,6 +4,8 @@ Central reusable GitHub Actions workflow and runner for parallel **Claude Code**
 
 ## Usage in any repository
 
+### Private repositories (`pull_request_target`)
+
 Add `.github/workflows/ai-review-gate.yml` pinned to a full commit SHA of `Gradiated/ai-review`:
 
 ```yaml
@@ -46,7 +48,7 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.0.0
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.1.3
     permissions:
       actions: write
       contents: read
@@ -59,6 +61,10 @@ jobs:
       force: ${{ inputs.force || false }}
     secrets: inherit
 ```
+
+### Public repositories (`workflow_run` + `ai-review-trigger.yml`)
+
+GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs.
 
 ## Repository prerequisites
 

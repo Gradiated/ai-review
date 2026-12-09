@@ -42,12 +42,7 @@ concurrency:
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
         format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
     }}
-  cancel-in-progress: >-
-    ${{
-      github.event_name == 'pull_request_target' &&
-      !github.event.pull_request.head.repo.fork &&
-      github.actor != 'dependabot[bot]'
-    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
 
 jobs:
   ai-review:

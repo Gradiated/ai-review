@@ -239,6 +239,7 @@ jobs:
         run: |
           set -euo pipefail
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth}"
           git -C pr-checkout cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || \
             git -C pr-checkout -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
               fetch --no-tags origin "${BASE_SHA}"
@@ -350,6 +351,7 @@ jobs:
         run: |
           set -euo pipefail
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth}"
           git -C pr-checkout cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || \
             git -C pr-checkout -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
               fetch --no-tags origin "${BASE_SHA}"

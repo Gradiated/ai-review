@@ -15,6 +15,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify job workflow context
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_REPO" == "Gradiated/ai-review" ]]
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
       - name: Run unit tests
         run: python3 -m unittest discover -s . -p 'test_*.py' -v
       - name: Validate workflow YAML
@@ -25,3 +33,19 @@ jobs:
               yaml.safe_load(path.read_text())
               print("YAML OK:", path)
           '
+
+  # Calls review.yml as a real reusable workflow on push/PR (all inner jobs skip on non-review events,
+  # proving GitHub Actions parses review.yml's workflow_call schema, permissions, and expressions).
+  reusable-schema-check:
+    uses: ./.github/workflows/review.yml
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+      pull-requests: read
+      statuses: write
+    with:
+      pr: ""
+      mode: "review"
+      force: false
+    secrets: inherit

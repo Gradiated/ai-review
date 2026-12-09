@@ -261,10 +261,13 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed["findings"][0]["severity"], "P1")
 
     def test_parse_codex_clean_and_errors(self):
-        clean = ai_review.parse_codex_output("Patch looks solid. No issues found.")
-        self.assertEqual(clean["findings"], [])
-        clean2 = ai_review.parse_codex_output("Patch is correct.")
-        self.assertEqual(clean2["findings"], [])
+        for clean_text in (
+            "Patch looks solid. No issues found.",
+            "Patch is correct.",
+            "No actionable defect was found in the caller: YAML parsing passed.",
+        ):
+            with self.subTest(clean=clean_text):
+                self.assertEqual(ai_review.parse_codex_output(clean_text)["findings"], [])
         for bad in (
             "",
             "Authentication failed: invalid API key",

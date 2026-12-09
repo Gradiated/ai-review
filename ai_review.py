@@ -74,9 +74,11 @@ CLAUDE_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 CODEX_CLEAN_RE = re.compile(
-    r"(?:patch is correct|no (?:major |blocking |genuine )?(?:issues|bugs|problems|findings|defects|review comments)|"
-    r"(?:didn't|did not) find any (?:major |blocking )?(?:issues|bugs|problems|findings)|"
-    r"looks good|nothing to report|lgtm|no changes needed|no actionable findings)",
+    r"(?:patch is correct|"
+    r"no (?:major |blocking |genuine |actionable |significant |critical )?"
+    r"(?:issues?|bugs?|problems?|findings?|defects?|concerns?|review comments?)(?:\s+(?:were|was)?\s*(?:found|identified|detected))?|"
+    r"(?:didn't|did not) find any (?:major |blocking |actionable )?(?:issues?|bugs?|problems?|findings?|defects?)|"
+    r"looks good|nothing to report|lgtm|no changes needed)",
     re.IGNORECASE,
 )
 CODEX_REFUSAL_RE = re.compile(
@@ -681,7 +683,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
     head_repo = (pr_data.get("head") or {}).get("repo") or {}
     is_fork = head_repo.get("full_name") != repo
 
-    if event == "pull_request_target":
+    if event in ("pull_request_target", "workflow_run"):
         if is_draft:
             print(f"PR #{pr} is a draft; skipping automatic AI review.")
             write_github_outputs(skip_outputs)

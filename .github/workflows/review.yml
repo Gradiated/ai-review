@@ -125,6 +125,10 @@ jobs:
     if: >-
       (github.event_name == 'pull_request_target' && github.actor != 'dependabot[bot]' &&
         github.event.pull_request.base.ref == 'main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.pull_requests[0] != null &&
+        github.event.workflow_run.pull_requests[0].base.ref == 'main') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
         github.event.comment.user.type == 'User' &&
@@ -152,7 +156,7 @@ jobs:
       pr_title: ${{ steps.prepare.outputs.pr_title }}
     env:
       REPO: ${{ github.repository }}
-      PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Create review app token

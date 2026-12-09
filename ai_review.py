@@ -83,7 +83,8 @@ CODEX_CLEAN_RE = re.compile(
 )
 CODEX_REFUSAL_RE = re.compile(
     r"(?:authentication failed|invalid api key|unable to review|cannot review|failed to connect|"
-    r"ran out of time|running out of time|could not complete|incomplete review|timed out)",
+    r"ran out of time|running out of time|could not complete|incomplete review|timed out|"
+    r"stopped early|only inspected (?:the first|part of))",
     re.IGNORECASE,
 )
 LEGACY_CODEX_BOT = "chatgpt-codex-connector[bot]"
@@ -315,13 +316,8 @@ def parse_codex_output(raw_text: str, repo_root: str = "") -> dict[str, Any]:
         )
     elif CODEX_REVIEW_HEADER_RE.search(text) and not findings:
         raise ReviewParseError("Codex emitted a 'Review comment:' section that could not be parsed.")
-    elif not findings:
-        if CODEX_REFUSAL_RE.search(text):
-            raise ReviewParseError(f"Codex could not complete review: {text[:300]}")
-        if not CODEX_CLEAN_RE.search(text):
-            raise ReviewParseError(
-                f"Codex output contained neither structured findings nor an explicit clean verdict: {text[:300]}"
-            )
+    elif not findings and CODEX_REFUSAL_RE.search(text):
+        raise ReviewParseError(f"Codex could not complete review: {text[:300]}")
 
     summary = "\n".join(preamble_lines).strip()
     if not summary:

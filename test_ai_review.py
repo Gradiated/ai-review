@@ -265,6 +265,7 @@ class ParserTests(unittest.TestCase):
             "Patch looks solid. No issues found.",
             "Patch is correct.",
             "No actionable defect was found in the caller: YAML parsing passed.",
+            "The only change is the reusable workflow's pinned SHA; its inputs and permissions are unchanged.",
         ):
             with self.subTest(clean=clean_text):
                 self.assertEqual(ai_review.parse_codex_output(clean_text)["findings"], [])

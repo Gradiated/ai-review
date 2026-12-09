@@ -76,5 +76,6 @@ jobs:
 ## Behavior
 
 - **Immediate parallel feedback:** `claude-review` and `codex-review` run concurrently; whichever finishes first posts its review summary and inline diff comments immediately without waiting for the other.
+- **Smart incremental reviews on follow-up commits:** On each new push (`synchronize`), any reviewer that already passed an earlier ancestor commit with no unaddressed blocking (P0/P1) findings reviews **only the incremental diff since its last passing commit** (`last_pass..head`) while keeping full repo context. Reviewers with an open blocking finding, force-pushed/rebased branches, or `/review --force` runs automatically fall back to the full PR diff (`base...head`) so a P0/P1 blocker can never be bypassed by an unrelated commit.
 - **Dual-reviewer approval gate:** `gate` waits for both reviewers and posts `APPROVE` only when both pass with zero blocking (`P0`/`P1`) findings, every earlier blocking finding is followed by a clean review of a newer commit from that reviewer, neither reviewer failed on `head`, and all review threads are resolved (`<= 100`).
 - **Commands:** Comment `@gradiated-review` or `/review` (with write access) to re-check or retry a missing/failed/fork PR review; comment `/review --force` to force both reviewers to re-run on the current commit.

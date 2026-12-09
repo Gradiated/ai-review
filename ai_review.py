@@ -576,6 +576,42 @@ def resolve_gateway_base_url() -> str:
     return f"http://{ip}:{port}"
 
 
+def select_incremental_bases(
+    *,
+    commits_newest_first: list[str],
+    head_sha: str,
+    app_login: str,
+    reviews: list[dict[str, Any]],
+    inline_comments: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Choose per-reviewer incremental base commits when safe, or '' for a full PR diff.
+
+    A reviewer uses an incremental diff (`last_pass..head`) ONLY when it already has a
+    completed passing review on an earlier commit in the PR and zero unaddressed P0/P1
+    findings. If it has an outstanding P0/P1 finding (including legacy Codex blockers),
+    it returns '' so it re-reviews the full PR diff and verifies the fix cannot be
+    bypassed by an unrelated commit.
+    """
+    state = evaluate_pr_state(
+        commits_newest_first=commits_newest_first,
+        head_sha=head_sha,
+        app_login=app_login,
+        app_slug=app_login.removesuffix("[bot]"),
+        reviews=reviews,
+        inline_comments=inline_comments,
+        threads={"totalCount": 0, "nodes": []},
+        job_results={},
+    )
+    bases: dict[str, str] = {}
+    for r in REVIEWERS:
+        pas = state["passing_commit"][r]
+        if pas and pas != head_sha and state["fix_reviewed"][r]:
+            bases[r] = pas
+        else:
+            bases[r] = ""
+    return bases
+
+
 def cmd_prepare(_args: argparse.Namespace) -> int:
     repo = os.environ["REPO"]
     pr = os.environ["PR"]
@@ -597,6 +633,8 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
         "run_gate": "false",
         "run_claude": "false",
         "run_codex": "false",
+        "claude_review_base": "",
+        "codex_review_base": "",
         "requested": "false",
         "head_sha": "",
         "base_sha": "",
@@ -661,6 +699,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
             write_github_outputs(skip_outputs)
             return 0
 
+    review_bases = {"claude": "", "codex": ""}
     if mode == "gate-only":
         run_claude = False
         run_codex = False
@@ -668,16 +707,50 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
         run_claude = True
         run_codex = True
     else:
-        reviews = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
+        reviews_raw = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
         reviewed_head: set[str] = set()
-        for rev in reviews:
-            if (rev.get("user") or {}).get("login") != app_login:
+        reviews_norm = []
+        for rev in reviews_raw:
+            login = (rev.get("user") or {}).get("login")
+            body = rev.get("body") or ""
+            reviews_norm.append(
+                {
+                    "id": rev.get("id"),
+                    "login": login,
+                    "state": rev.get("state"),
+                    "commit_id": rev.get("commit_id"),
+                    "body": body,
+                }
+            )
+            if login != app_login:
                 continue
-            marker = parse_review_marker(rev.get("body") or "")
+            marker = parse_review_marker(body)
             if marker and marker.get("status") == "completed" and marker.get("commit") == head_sha:
                 reviewed_head.add(marker["reviewer"])
         run_claude = "claude" not in reviewed_head
         run_codex = "codex" not in reviewed_head
+
+        if run_claude or run_codex:
+            commits_raw = gh_api(f"repos/{repo}/pulls/{pr}/commits", token=token, paginate=True) or []
+            commits_newest_first = [c["sha"] for c in reversed(commits_raw)]
+            comments_raw = gh_api(f"repos/{repo}/pulls/{pr}/comments", token=token, paginate=True) or []
+            inline_comments = [
+                {
+                    "review": c.get("pull_request_review_id"),
+                    "login": (c.get("user") or {}).get("login"),
+                    "reply": c.get("in_reply_to_id"),
+                    "commit": c.get("original_commit_id"),
+                    "body": c.get("body") or "",
+                }
+                for c in comments_raw
+            ]
+            review_bases = select_incremental_bases(
+                commits_newest_first=commits_newest_first,
+                head_sha=head_sha,
+                app_login=app_login,
+                reviews=reviews_norm,
+                inline_comments=inline_comments,
+            )
 
     if run_claude or run_codex:
         active = [REVIEWER_LABELS[r] for r, enabled in (("claude", run_claude), ("codex", run_codex)) if enabled]
@@ -696,6 +769,8 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
             "run_gate": "true",
             "run_claude": "true" if run_claude else "false",
             "run_codex": "true" if run_codex else "false",
+            "claude_review_base": review_bases["claude"] if run_claude else "",
+            "codex_review_base": review_bases["codex"] if run_codex else "",
             "requested": "true" if requested else "false",
             "head_sha": head_sha,
             "base_sha": base_sha,
@@ -709,8 +784,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
 def _run_claude(
     *,
     checkout: Path,
-    base_sha: str,
-    head_sha: str,
+    diff_range: str,
     gateway_url: str,
     api_key: str,
     model: str,
@@ -736,7 +810,7 @@ def _run_claude(
         "claude",
         "--bare",
         "-p",
-        f"/code-review {base_sha}...{head_sha}",
+        f"/code-review {diff_range}",
         "--model",
         model,
         "--effort",
@@ -837,6 +911,7 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
     checkout = Path(args.checkout).resolve()
     base_sha = args.base_sha
     head_sha = args.head_sha
+    requested_review_base = (args.review_base or "").strip()
     pr_title = args.title or ""
     output_path = Path(args.output)
     diff_lines_path = Path(args.diff_lines)
@@ -853,33 +928,63 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
     subprocess.run(["git", "-C", str(checkout), "config", "--local", "core.fsmonitor", "false"], check=False)
     subprocess.run(["git", "-C", str(checkout), "config", "--local", "--unset-all", "diff.external"], check=False)
 
-    diff_proc = subprocess.run(
+    # Always compute GitHub inline diff hunks from the full PR diff (base_sha...head_sha).
+    pr_diff_proc = subprocess.run(
         ["git", "-C", str(checkout), "diff", "--no-ext-diff", "--unified=3", f"{base_sha}...{head_sha}"],
         capture_output=True,
         text=True,
         check=True,
     )
-    diff_hunks = parse_diff_right_lines(diff_proc.stdout)
+    diff_hunks = parse_diff_right_lines(pr_diff_proc.stdout)
     diff_lines_path.write_text(json.dumps(diff_hunks), encoding="utf-8")
+
+    # Use incremental range (review_base..head_sha) only when review_base is a verified ancestor of head_sha.
+    incremental = False
+    effective_base = base_sha
+    claude_range = f"{base_sha}...{head_sha}"
+    if (
+        re.fullmatch(r"[0-9a-f]{40}", requested_review_base)
+        and requested_review_base != head_sha
+        and subprocess.run(
+            ["git", "-C", str(checkout), "merge-base", "--is-ancestor", requested_review_base, head_sha],
+            check=False,
+        ).returncode
+        == 0
+    ):
+        incremental = True
+        effective_base = requested_review_base
+        claude_range = f"{requested_review_base}..{head_sha}"
+
+    review_diff_proc = (
+        subprocess.run(
+            ["git", "-C", str(checkout), "diff", "--no-ext-diff", "--unified=3", claude_range],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if incremental
+        else pr_diff_proc
+    )
 
     result_payload: dict[str, Any] = {
         "reviewer": reviewer,
         "model": model,
         "commit": head_sha,
+        "review_base": effective_base,
+        "incremental": incremental,
         "status": "failed",
         "summary": "",
         "error": None,
         "findings": [],
     }
 
-    if not diff_proc.stdout.strip():
-        result_payload.update(
-            {
-                "status": "completed",
-                "summary": "No file diff between base and head.",
-                "findings": [],
-            }
+    if not review_diff_proc.stdout.strip():
+        summary = (
+            f"No file changes since last reviewed commit `{effective_base[:7]}`."
+            if incremental
+            else "No file diff between base and head."
         )
+        result_payload.update({"status": "completed", "summary": summary, "findings": []})
         output_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
         return 0
 
@@ -896,8 +1001,7 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
                 if reviewer == "claude":
                     parsed = _run_claude(
                         checkout=checkout,
-                        base_sha=base_sha,
-                        head_sha=head_sha,
+                        diff_range=claude_range,
                         gateway_url=gateway_url,
                         api_key=api_key,
                         model=model,
@@ -907,7 +1011,7 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
                 else:
                     parsed = _run_codex(
                         checkout=checkout,
-                        base_sha=base_sha,
+                        base_sha=effective_base,
                         pr_title=pr_title,
                         gateway_url=gateway_url,
                         api_key=api_key,
@@ -997,11 +1101,17 @@ def build_review_submission(
 
     def compose_body(extra_findings: list[dict[str, Any]]) -> str:
         non_blocking = len(findings) - blocking_count
+        review_base = str(result.get("review_base") or "")
+        scope = (
+            f"incremental `{review_base[:7]}..{commit[:7]}`"
+            if result.get("incremental") and review_base
+            else f"`{commit[:7]}`"
+        )
         if not findings:
-            header = f"**{label} Review (`{model}`):** No issues found on `{commit[:7]}`."
+            header = f"**{label} Review (`{model}`):** No issues found on {scope}."
         else:
             header = (
-                f"**{label} Review (`{model}`):** Found {len(findings)} issue(s) on `{commit[:7]}` "
+                f"**{label} Review (`{model}`):** Found {len(findings)} issue(s) on {scope} "
                 f"({blocking_count} blocking P0/P1, {non_blocking} non-blocking P2/P3)."
             )
         sections = [header]
@@ -1434,6 +1544,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--checkout", required=True)
     run_p.add_argument("--base-sha", required=True)
     run_p.add_argument("--head-sha", required=True)
+    run_p.add_argument("--review-base", default="")
     run_p.add_argument("--title", default="")
     run_p.add_argument("--output", required=True)
     run_p.add_argument("--diff-lines", required=True)

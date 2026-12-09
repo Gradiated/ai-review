@@ -143,6 +143,8 @@ jobs:
       run_gate: ${{ steps.prepare.outputs.run_gate }}
       run_claude: ${{ steps.prepare.outputs.run_claude }}
       run_codex: ${{ steps.prepare.outputs.run_codex }}
+      claude_review_base: ${{ steps.prepare.outputs.claude_review_base }}
+      codex_review_base: ${{ steps.prepare.outputs.codex_review_base }}
       requested: ${{ steps.prepare.outputs.requested }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
       base_sha: ${{ steps.prepare.outputs.base_sha }}
@@ -208,6 +210,7 @@ jobs:
       PR: ${{ needs.prepare.outputs.pr }}
       HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
       BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      REVIEW_BASE: ${{ needs.prepare.outputs.claude_review_base }}
       PR_TITLE: ${{ needs.prepare.outputs.pr_title }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       CLAUDE_CODE_VERSION: ${{ inputs.claude_code_version }}
@@ -274,6 +277,7 @@ jobs:
             --checkout "$GITHUB_WORKSPACE/pr-checkout" \
             --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
+            --review-base "$REVIEW_BASE" \
             --title "$PR_TITLE" \
             --output "$RUNNER_TEMP/review-work/claude-result.json" \
             --diff-lines "$RUNNER_TEMP/review-work/claude-diff.json"
@@ -320,6 +324,7 @@ jobs:
       PR: ${{ needs.prepare.outputs.pr }}
       HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
       BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      REVIEW_BASE: ${{ needs.prepare.outputs.codex_review_base }}
       PR_TITLE: ${{ needs.prepare.outputs.pr_title }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       CODEX_VERSION: ${{ inputs.codex_version }}
@@ -386,6 +391,7 @@ jobs:
             --checkout "$GITHUB_WORKSPACE/pr-checkout" \
             --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
+            --review-base "$REVIEW_BASE" \
             --title "$PR_TITLE" \
             --output "$RUNNER_TEMP/review-work/codex-result.json" \
             --diff-lines "$RUNNER_TEMP/review-work/codex-diff.json"

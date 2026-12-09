@@ -468,6 +468,51 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual((out["run_gate"], out["run_claude"], out["run_codex"]), ("true", "false", "false"))
         self.assertEqual(writes, [])
 
+    def test_prepare_selects_incremental_base_only_when_no_unaddressed_blocker(self):
+        # Claude passed MID cleanly -> incremental from MID; Codex had a P1 on MID -> full diff ('')!
+        p1_badge = ai_review.BADGES["P1"]
+        fixture = self._base_fixture(
+            reviews=[
+                make_marker_review(review_id=1, reviewer="claude", commit=MID, blocking_count=0),
+                make_marker_review(review_id=2, reviewer="codex", commit=MID, blocking_count=1, finding_count=1, model="gpt-6.2-sol"),
+            ],
+            comments=[
+                {
+                    "pull_request_review_id": 2,
+                    "user": {"login": APP_BOT},
+                    "in_reply_to_id": None,
+                    "original_commit_id": MID,
+                    "body": f"**<sub><sub>{p1_badge}</sub></sub> [Codex] Bug**",
+                }
+            ],
+        )
+        out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "pull_request_target"})
+        self.assertEqual((out["run_claude"], out["run_codex"]), ("true", "true"))
+        self.assertEqual(out["claude_review_base"], MID)
+        self.assertEqual(out["codex_review_base"], "")
+
+        # With --force, both run full diffs ('').
+        out_force, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch", "FORCE": "true"})
+        self.assertEqual((out_force["claude_review_base"], out_force["codex_review_base"]), ("", ""))
+
+    def test_build_review_submission_formats_incremental_header(self):
+        primary, _ = ai_review.build_review_submission(
+            {
+                "reviewer": "claude",
+                "model": "claude-opus-5-5",
+                "commit": HEAD,
+                "review_base": MID,
+                "incremental": True,
+                "status": "completed",
+                "summary": "Clean follow-up commit.",
+                "error": None,
+                "findings": [],
+            },
+            {},
+            "https://example.test/runs/1",
+        )
+        self.assertIn(f"incremental `{MID[:7]}..{HEAD[:7]}`", primary["body"])
+
     # --- post-review tests ---
 
     def test_post_review_falls_back_to_body_only_on_422(self):

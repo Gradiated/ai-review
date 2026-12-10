@@ -1636,19 +1636,20 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
         run_claude = run["claude"]
         run_codex = run["codex"]
 
-    if mode != "gate-only":
-        discussion = fetch_discussion(repo, pr, token)
-        if discussion is not None:
-            # Replies on findings get a re-check of just that finding by the reviewer that raised it.
-            thread_checks = pending_thread_checks(
-                threads=discussion["threads"],
-                app_login=app_login,
-                pr_author=(pr_data.get("user") or {}).get("login") or "",
-                repo_private=_repo_private(pr_data),
-            )
-            for r in REVIEWERS:
-                if thread_checks[r]:
-                    print(f"{REVIEWER_LABELS[r]} will re-check {len(thread_checks[r])} finding thread(s) with new replies.")
+    # Every run re-checks findings with unanswered replies, gate-only ones included: any of them can
+    # replace a reply's queued run in the PR's concurrency group, and that reply must not be lost.
+    discussion = fetch_discussion(repo, pr, token)
+    if discussion is not None:
+        # Replies on findings get a re-check of just that finding by the reviewer that raised it.
+        thread_checks = pending_thread_checks(
+            threads=discussion["threads"],
+            app_login=app_login,
+            pr_author=(pr_data.get("user") or {}).get("login") or "",
+            repo_private=_repo_private(pr_data),
+        )
+        for r in REVIEWERS:
+            if thread_checks[r]:
+                print(f"{REVIEWER_LABELS[r]} will re-check {len(thread_checks[r])} finding thread(s) with new replies.")
 
     if run_claude or run_codex:
         review_context = collect_review_context(

@@ -7,9 +7,9 @@
 # no environment, and can only dispatch: when someone replies on a Claude or
 # Codex finding, it dispatches the caller's gate workflow on main with
 # `mode=review`. There, the reviewer that raised each replied-to finding
-# re-checks it and answers in its thread. Each dispatched run handles every
-# finding with an unanswered reply, so a dispatch that waits in the PR's
-# concurrency group and gets replaced by a newer one loses nothing.
+# re-checks it and answers in its thread. Every gate run (review or gate-only)
+# handles every finding with an unanswered reply, so a dispatch that waits in the
+# PR's concurrency group and gets replaced by any newer run loses nothing.
 name: Gradiated AI Review reply
 
 on:

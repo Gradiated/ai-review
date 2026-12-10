@@ -48,7 +48,10 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.2
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.3
+    # Exactly the permissions review.yml's jobs request. ai-review's CI calls
+    # review.yml with this same grant, so a release that needed more would fail
+    # there before any caller pins it.
     permissions:
       actions: write
       contents: read
@@ -73,9 +76,10 @@ Add `.github/workflows/ai-review-reply.yml`, pinned to the same SHA, so a reply 
 #
 # reply.yml's one job requests exactly those permissions. It skips replies that
 # aren't on a Claude or Codex finding, then dispatches the gate with only `pr` and
-# `mode=review`. That run reviews head if it hasn't been reviewed and re-checks
-# every finding with an unanswered reply from the PR author or a collaborator, so
-# a queued gate run it replaces in the ai-review-gate-<pr> group loses nothing.
+# `mode=review`. That run reviews head if it hasn't been reviewed. Every gate run,
+# gate-only ones included, re-checks every finding with an unanswered reply from
+# the PR author or a collaborator, so whichever run replaces another in the
+# ai-review-gate-<pr> group, no reply is lost.
 # GitHub doesn't run this event while a PR conflicts with main; those replies are
 # re-checked on the next push.
 # See https://github.com/Gradiated/ai-review for full behavior and rules.
@@ -98,7 +102,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.repository.visibility == 'private' ||
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
-    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.2
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.3
     permissions:
       actions: write
       pull-requests: read

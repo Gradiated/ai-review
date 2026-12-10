@@ -23,7 +23,7 @@ APP = "gradiated-review"
 APP_BOT = f"{APP}[bot]"
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, re, sys
 
 fixture = json.loads(pathlib.Path("fixture.json").read_text())
 args = sys.argv[1:]
@@ -105,6 +105,17 @@ elif endpoint == "graphql":
     if fixture.get("graphql_error"):
         sys.stderr.write("gh: GraphQL error\n")
         sys.exit(1)
+    # Like GitHub with the review app's token: no `contents` permission, so no Commit objects.
+    if re.search(r"(?i)commit\s*\{", (fields or {}).get("query", "")):
+        sys.stderr.write("gh: Resource not accessible by integration\n")
+        sys.exit(1)
+    def strip_commits(node):
+        # The query doesn't ask for commits (see above), so GitHub doesn't return them.
+        node = json.loads(json.dumps(node))
+        for c in (node.get("comments") or {}).get("nodes") or []:
+            c.pop("originalCommit", None)
+        return node
+
     def thread_node(thread):
         if isinstance(thread, dict):
             return thread
@@ -131,7 +142,7 @@ elif endpoint == "graphql":
                 "pullRequest": {
                     "reviewThreads": {
                         "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [thread_node(t) for t in fixture["threads"]],
+                        "nodes": [strip_commits(thread_node(t)) for t in fixture["threads"]],
                     }
                 }
             }
@@ -1274,12 +1285,15 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
             issue_comments=[
                 {"user": {"login": "joshsny", "type": "User"}, "author_association": "MEMBER", "body": "Also covered by tests.", "created_at": "2026-12-01T00:00:00Z"}
             ],
+            # The REST review comments say which commit the finding was raised on; GraphQL can't.
+            comments=[{"id": 1000, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": MID, "body": p1}],
         )
         out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "pull_request_target"})
         context = json.loads(out["review_context"])
         self.assertEqual(context["description"]["body"], "Retries are best effort; we accept duplicate sends.")
         self.assertEqual(context["description"]["role"], "PR author, member")
         self.assertEqual(context["findings"][0]["title"], "Null deref")
+        self.assertEqual(context["findings"][0]["raised_on"], MID[:7])
         self.assertEqual(context["findings"][0]["replies"][0]["body"], "Intentional, see docs.")
         self.assertEqual(context["comments"][0]["body"], "Also covered by tests.")
 

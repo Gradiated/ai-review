@@ -147,7 +147,6 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
               authorAssociation
               body
               createdAt
-              originalCommit { oid }
             }
           }
         }
@@ -1365,12 +1364,26 @@ def fetch_review_threads(repo: str, pr: str, token: str, max_pages: int = 10) ->
 def fetch_discussion(repo: str, pr: str, token: str) -> dict[str, list[dict[str, Any]]] | None:
     """Fetch review threads and PR comments; None when GitHub can't be read (best effort)."""
     try:
+        threads = fetch_review_threads(repo, pr, token)
+        # GraphQL Commit fields need `contents` permission, which the review app's token doesn't
+        # have, so the commit each comment was made on comes from the REST review comments.
+        review_comments = gh_api(f"repos/{repo}/pulls/{pr}/comments", token=token, paginate=True) or []
+        commit_by_id = {
+            c.get("id"): c.get("original_commit_id") for c in review_comments if isinstance(c, dict)
+        }
+        for thread in threads:
+            for node in (thread.get("comments") or {}).get("nodes") or []:
+                oid = commit_by_id.get(node.get("databaseId"))
+                if oid:
+                    node["originalCommit"] = {"oid": oid}
         return {
-            "threads": fetch_review_threads(repo, pr, token),
+            "threads": threads,
             "issue_comments": gh_api(f"repos/{repo}/issues/{pr}/comments", token=token, paginate=True) or [],
         }
     except Exception as exc:  # noqa: BLE001 - reviews still run without discussion context.
-        print(f"Could not fetch the PR discussion: {exc}", file=sys.stderr)
+        # Without the discussion, reviews run fresh and replies aren't re-checked: make that visible.
+        message = f"Could not fetch the PR discussion, so this run ignores it and re-checks no replies: {exc}"
+        print(f"::warning::{message}" if os.environ.get("GITHUB_ACTIONS") else message, file=sys.stderr)
         return None
 
 

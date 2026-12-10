@@ -16,6 +16,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
+  pull_request_review_comment:
+    types: [created]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
@@ -38,11 +40,14 @@ on:
 permissions: {}
 
 concurrency:
+  # Comments and replies get a group of their own, so they never wait behind or
+  # cancel a review, and replies on different PRs never cancel each other.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
-        format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
+        (github.event_name == 'pull_request_review_comment' && format('ai-review-reply-{0}', github.event.comment.id) ||
+          format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr)))
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
 
@@ -64,7 +69,7 @@ jobs:
 
 ### Public repositories (`workflow_run` + `ai-review-trigger.yml`)
 
-GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs.
+GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs. Also add `pull_request_review_comment: types: [created]` to `ai-review-gate.yml`'s triggers so replies on findings get re-checked, and give it its own concurrency group per comment, as in the private template (`format('ai-review-reply-{0}', github.event.comment.id)`). Otherwise reply events fall into one group shared by every PR, and replies on different PRs can cancel each other.
 
 ## Repository prerequisites
 
@@ -83,5 +88,11 @@ GitHub blocks `pull_request_target` on public repositories by default. For publi
 
 - **Immediate parallel feedback:** `claude-review` and `codex-review` run concurrently; whichever finishes first posts its review summary and inline diff comments immediately without waiting for the other.
 - **Smart incremental reviews on follow-up commits:** On each new push (`synchronize`), any reviewer that already passed an earlier ancestor commit with no unaddressed blocking (P0/P1) findings reviews **only the incremental diff since its last passing commit** (`last_pass..head`) while keeping full repo context. Reviewers with an open blocking finding, force-pushed/rebased branches, or `/review --force` runs automatically fall back to the full PR diff (`base...head`) so a P0/P1 blocker can never be bypassed by an unrelated commit.
-- **Dual-reviewer approval gate:** `gate` waits for both reviewers and posts `APPROVE` when both pass with zero blocking (`P0`/`P1`) findings (P2/P3 findings and unresolved review comments do not block approval), every earlier blocking finding is followed by a clean review of a newer commit from that reviewer, and neither reviewer failed on `head`.
-- **Commands:** Comment `@gradiated-review` or `/review` (with write access) to re-check or retry a missing/failed/fork PR review; comment `/review --force` to force both reviewers to re-run on the current commit.
+- **Reviews read the PR discussion:** Each review gets the PR description, review threads people started, PR comments and review summaries, and, once there are any, every earlier Claude and Codex finding with its thread state (open/resolved/outdated) and replies. Human posts count only from the PR author and repository owners/members/collaborators. In a private repository that is everyone who can comment. In a public one it goes by GitHub's author association, and other commenters and all bots are ignored.
+  - **Explanations** (the input can't occur, it's handled elsewhere, it's intended) are checked against the code. A finding is dropped if the explanation holds up and re-raised, naming whose reply it disputes, if not.
+  - **Decisions** (risk accepted, won't fix, deferred to a follow-up, out of scope, deliberate trade-off) are respected even though the issue is still in the code. That holds whether the decision is in a reply, a comment, a review thread or the PR description, and it covers issues never raised as findings. The one exception is a decision that clearly misunderstands the issue, e.g. accepting a "minor" risk that actually loses data. Only owners, members and collaborators can make decisions; an outside contributor's PR description can't accept a risk for the project.
+  - **Re-reviews:** reviewers drop fixed findings, re-report an unfixed P0/P1 nobody has answered, and don't repeat earlier P2/P3 findings.
+  - **Replies on a finding:** to dispute a finding or accept its risk, reply on it (resolving it is optional). A reply on any Claude or Codex finding, P0 to P3, has the reviewer that raised it re-check just that finding against the current code and the thread, without a push and without a full review. It answers in the thread: withdrawn, or still stands at the same or a lower severity (never higher). A withdrawn or lowered P0/P1 stops blocking the gate. A newer reply gets another re-check, and the latest one counts. Up to 4 threads per reviewer per run, newest replies first; the rest wait for the next run. Same-repo PRs only: fork PRs can't dispatch workflows from a reply, so comment `@gradiated-review` instead.
+  - Review summaries note how much of this was considered. If the context is too large, decisions and answered or blocking findings are kept first. If it can't be fetched, the review runs without it.
+- **Dual-reviewer approval gate:** `gate` waits for both reviewers and posts `APPROVE` when both pass with zero blocking (`P0`/`P1`) findings (P2/P3 findings and unresolved review comments do not block approval), every earlier blocking finding is followed by a later clean review from that reviewer (of a newer commit, or a re-review of the same commit after `@gradiated-review`) or was withdrawn or lowered below P1 by a re-check in its thread, and neither reviewer failed on `head`.
+- **Commands:** Comment `@gradiated-review` or `/review` (with write access) to re-check, retry a missing/failed/fork PR review, or re-review the current commit with any reviewer that is still blocking on it; comment `/review --force` to force both reviewers to re-run on the current commit.

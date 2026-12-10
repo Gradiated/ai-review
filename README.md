@@ -38,6 +38,15 @@ on:
 permissions: {}
 
 concurrency:
+  # Isolate issue_comment events so unauthorized or skipped runs never collide
+  # with or cancel an in-flight PR review. Trust can't be checked in a concurrency
+  # key, so this is deliberate even though it allows rare overlaps:
+  # - An `@gradiated-review` run can run alongside another run for the same PR
+  #   and review a head a second time. A reply the other run already answered
+  #   isn't answered again.
+  # - In the per-PR group, a newer dispatch (a push, a reply) replaces a queued
+  #   one, even a manual `force` dispatch. Every run re-checks open replies, and
+  #   a `/review --force` comment runs in its own group, so it can't be replaced.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
@@ -48,10 +57,12 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.6
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.7
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
-    # there before any caller pins it.
+    # there before any caller pins it. Reviews, approvals and replies are posted
+    # with the GitHub App token review.yml mints from the AI_REVIEW_APP_*
+    # settings, not with GITHUB_TOKEN, so `pull-requests: read` is enough here.
     permissions:
       actions: write
       contents: read
@@ -107,7 +118,7 @@ jobs:
       !github.event.pull_request.draft &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.6
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.7
     permissions:
       actions: write
       pull-requests: read
@@ -117,7 +128,127 @@ It is separate from `ai-review-gate.yml` so the gate, which gets the review secr
 
 ### Public repositories (`workflow_run` + `ai-review-trigger.yml`)
 
-GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs.
+GitHub blocks `pull_request_target` on public repositories by default, so a tiny unprivileged trigger workflow runs on `pull_request` and the gate runs on its `workflow_run`. The gate checks the triggering run in both `concurrency` and `jobs.ai-review.if`. The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs. Add the reply workflow above too.
+
+`.github/workflows/ai-review-trigger.yml`:
+
+```yaml
+# Lightweight pull_request trigger for ai-review-gate.yml on public repositories
+# where GitHub blocks pull_request_target by default. Only targets main because
+# the reusable gate protects PRs into main; trust/origin/draft/Dependabot checks
+# are enforced in ai-review-gate.yml and Gradiated/ai-review on main.
+name: AI review trigger
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ai-review-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Emit trigger signal
+        run: echo "Triggering AI review gate for PR ${{ github.event.pull_request.number }}"
+```
+
+`.github/workflows/ai-review-gate.yml`:
+
+```yaml
+# Parallel Claude Code + Codex AI review gate via Gradiated/ai-review.
+# See https://github.com/Gradiated/ai-review for full behavior and rules.
+name: AI review gate
+
+on:
+  workflow_run:
+    workflows: ["AI review trigger"]
+    types: [completed]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+      mode:
+        description: Execution mode
+        type: choice
+        default: review
+        options:
+          - review
+          - gate-only
+      force:
+        description: Force re-running Claude and Codex even if already reviewed on head
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # Isolate issue_comment and cancelled/fork/Dependabot/non-main workflow_run
+  # events so unauthorized or skipped runs never collide with or cancel an
+  # in-flight PR review. Trust can't be checked in a concurrency key, so this is
+  # deliberate even though it allows rare overlaps:
+  # - An `@gradiated-review` run can run alongside another run for the same PR
+  #   and review a head a second time. A reply the other run already answered
+  #   isn't answered again.
+  # - In the per-PR group, a newer dispatch (a push, a reply) replaces a queued
+  #   one, even a manual `force` dispatch. Every run re-checks open replies, and
+  #   a `/review --force` comment runs in its own group, so it can't be replaced.
+  group: >-
+    ${{
+      github.event_name == 'schedule' && 'ai-review-sweep' ||
+      (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
+        (github.event_name == 'workflow_run' &&
+          !(github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.event == 'pull_request' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            github.event.workflow_run.actor.login != 'dependabot[bot]' &&
+            github.event.workflow_run.pull_requests[0] != null &&
+            github.event.workflow_run.pull_requests[0].base.ref == 'main') &&
+          format('ai-review-run-{0}', github.event.workflow_run.id) ||
+          format('ai-review-gate-{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr)))
+    }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.actor.login != 'dependabot[bot]' && github.event.workflow_run.pull_requests[0] != null && github.event.workflow_run.pull_requests[0].base.ref == 'main' }}
+
+jobs:
+  ai-review:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.actor.login != 'dependabot[bot]' &&
+        github.event.workflow_run.pull_requests[0] != null &&
+        github.event.workflow_run.pull_requests[0].base.ref == 'main')
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.7
+    # Exactly the permissions review.yml's jobs request. ai-review's CI calls
+    # review.yml with this same grant, so a release that needed more would fail
+    # there before any caller pins it. Reviews, approvals and replies are posted
+    # with the GitHub App token review.yml mints from the AI_REVIEW_APP_*
+    # settings, not with GITHUB_TOKEN, so `pull-requests: read` is enough here.
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+      pull-requests: read
+      statuses: write
+    with:
+      pr: ${{ inputs.pr || github.event.workflow_run.pull_requests[0].number || '' }}
+      mode: ${{ inputs.mode || 'review' }}
+      force: ${{ inputs.force || false }}
+    secrets: inherit
+```
 
 ## Repository prerequisites
 
@@ -140,7 +271,7 @@ GitHub blocks `pull_request_target` on public repositories by default. For publi
   - **Explanations** (the input can't occur, it's handled elsewhere, it's intended) are checked against the code. A finding is dropped if the explanation holds up and re-raised, naming whose reply it disputes, if not.
   - **Decisions** (risk accepted, won't fix, deferred to a follow-up, out of scope, deliberate trade-off) are respected even though the issue is still in the code. That holds whether the decision is in a reply, a comment, a review thread or the PR description, and it covers issues never raised as findings. The one exception is a decision that clearly misunderstands the issue, e.g. accepting a "minor" risk that actually loses data. Only owners, members and collaborators can make decisions; an outside contributor's PR description can't accept a risk for the project.
   - **Re-reviews:** reviewers drop fixed findings, re-report an unfixed P0/P1 nobody has answered, and don't repeat earlier P2/P3 findings.
-  - **Replies on a finding:** to dispute a finding or accept its risk, reply on it (resolving it is optional). A reply on any Claude or Codex finding, P0 to P3, has the reviewer that raised it re-check just that finding against the current code and the thread, without a push and without a full review. It answers in the thread: withdrawn, or still stands at the same or a lower severity (never higher). A withdrawn or lowered P0/P1 stops blocking the gate. A newer reply gets another re-check, and the latest one counts. Up to 4 threads per reviewer per run, P0/P1 findings first, then unresolved threads, then newest replies; the run queues another for the rest. Same-repo PRs only: fork PRs can't dispatch workflows from a reply, so comment `@gradiated-review` instead.
+  - **Replies on a finding:** to dispute a finding or accept its risk, reply on it (resolving it is optional). A reply on any Claude or Codex finding, P0 to P3, has the reviewer that raised it re-check just that finding against the current code and the thread, without a push and without a full review. It answers in the thread: withdrawn, or still stands at the same or a lower severity (never higher). A withdrawn or lowered P0/P1 stops blocking the gate, and a withdrawn finding's thread is resolved, so repos that require resolved threads can merge. A newer reply gets another re-check, and the latest one counts; a reply another run already answered isn't answered again. Up to 4 threads per reviewer per run, P0/P1 findings first, then unresolved threads, then newest replies; the run queues another for the rest. Same-repo PRs only: fork PRs can't dispatch workflows from a reply, so comment `@gradiated-review` instead.
   - Review summaries note how much of this was considered. If the context is too large, decisions and answered or blocking findings are kept first. If it can't be fetched, the review runs without it.
 - **Dual-reviewer approval gate:** `gate` waits for both reviewers and posts `APPROVE` when both pass with zero blocking (`P0`/`P1`) findings (P2/P3 findings and unresolved review comments do not block approval), every earlier blocking finding is followed by a later clean review from that reviewer (of a newer commit, or a re-review of the same commit after `@gradiated-review`) or was withdrawn or lowered below P1 by a re-check in its thread, and neither reviewer failed on `head`.
 - **Commands:** Comment `@gradiated-review` or `/review` (with write access) to re-check, retry a missing/failed/fork PR review, or re-review the current commit with any reviewer that is still blocking on it; comment `/review --force` to force both reviewers to re-run on the current commit.

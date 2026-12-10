@@ -135,6 +135,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          id
           isResolved
           isOutdated
           path
@@ -154,6 +155,13 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
       }
     }
   }
+}
+"""
+
+
+RESOLVE_THREAD_MUTATION = """
+mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
 }
 """
 
@@ -1145,6 +1153,7 @@ def pending_thread_checks(
         pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
             {
                 "finding_id": finding_id,
+                "thread_id": str(thread.get("id") or ""),
                 "severity": parsed["severity"],
                 "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
                 "body": _truncate(parsed["body"]),
@@ -2081,7 +2090,14 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                     timeout_s=timeout_s,
                 )
                 verdict = parse_thread_verdict(raw, item["severity"])
-                return {"finding_id": item["finding_id"], "seen": item["seen"], "original_severity": item["severity"], **verdict}
+                return {
+                    "finding_id": item["finding_id"],
+                    "thread_id": item.get("thread_id") or "",
+                    "resolved": bool(item.get("resolved")),
+                    "seen": item["seen"],
+                    "original_severity": item["severity"],
+                    **verdict,
+                }
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 if attempt == 0 and time.monotonic() - start < 45 and not isinstance(exc, subprocess.TimeoutExpired):
@@ -2101,6 +2117,32 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
     return 0 if done else 1
 
 
+def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dict[int, int]:
+    """Latest `seen` comment id each finding's re-checks have answered, by finding comment id.
+
+    Best effort: with no app slug, or if the comments can't be read, nothing counts as answered.
+    """
+    if not app_slug:
+        return {}
+    try:
+        comments = gh_api(f"repos/{repo}/pulls/{pr}/comments", token=token, paginate=True) or []
+    except RuntimeError as exc:
+        print(f"Could not read earlier re-checks, so none are skipped: {exc}", file=sys.stderr)
+        return {}
+    answered: dict[int, int] = {}
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        user = comment.get("user") or {}
+        parent = comment.get("in_reply_to_id")
+        if not isinstance(parent, int) or not _is_app_author({"__typename": user.get("type"), "login": user.get("login")}, app_slug):
+            continue
+        marker = parse_thread_marker(comment.get("body") or "")
+        if marker:
+            answered[parent] = max(answered.get(parent, 0), marker["seen"])
+    return answered
+
+
 def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     repo = os.environ["REPO"]
     pr = os.environ["PR"]
@@ -2113,12 +2155,17 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     reviewer = data.get("reviewer")
     if reviewer not in REVIEWERS:
         raise RuntimeError(f"Unknown reviewer in thread re-check results: {reviewer!r}")
+    answered = answered_thread_checks(repo, pr, token, os.environ.get("APP_SLUG", ""))
     failures = 0
     posted = 0
     for check in data.get("checks") or []:
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
             continue  # Left unanswered, so the next run picks the thread up again.
+        if answered.get(finding_id, 0) >= int(check.get("seen") or 0):
+            # Another run (e.g. an overlapping `@gradiated-review` one) already answered these replies.
+            print(f"Finding {finding_id} was already re-checked by another run; not answering again.")
+            continue
         body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=str(data.get("commit") or ""), check=check)
         try:
             gh_api(
@@ -2131,6 +2178,14 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
+            continue
+        # A withdrawn finding needs nothing more, so close its thread for repos that require resolved threads.
+        thread_id = str(check.get("thread_id") or "")
+        if check["verdict"] == "withdraw" and thread_id and not check.get("resolved"):
+            try:
+                gh_api("graphql", token=token, fields={"query": RESOLVE_THREAD_MUTATION}, graphql_vars={"threadId": thread_id})
+            except RuntimeError as exc:
+                print(f"Withdrew finding {finding_id} but could not resolve its thread: {exc}", file=sys.stderr)
     # A follow-up run for threads this run left over is queued only after progress, so it can't loop.
     write_github_outputs({"replied": "true" if posted else "false"})
     return 1 if failures else 0

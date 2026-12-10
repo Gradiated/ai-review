@@ -102,6 +102,9 @@ elif "/issues/" in endpoint and endpoint.endswith("/comments"):
     print(json.dumps([fixture.get("issue_comments", [])]))
 elif endpoint.endswith("/comments"):
     print(json.dumps([fixture["comments"]]))
+elif endpoint == "graphql" and "resolveReviewThread" in (fields or {}).get("query", ""):
+    record("resolve")
+    print(json.dumps({"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}}))
 elif endpoint == "graphql":
     if fixture.get("graphql_error"):
         sys.stderr.write("gh: GraphQL error\n")
@@ -973,6 +976,7 @@ def make_thread(
             }
         )
     return {
+        "id": f"PRRT_{first_id}",
         "isResolved": resolved,
         "isOutdated": outdated,
         "path": path,
@@ -1354,6 +1358,7 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
         self.assertEqual([w for w in writes if w["kind"] == "status"], [])
         [check] = json.loads(out["claude_threads"])
         self.assertEqual((check["finding_id"], check["severity"], check["seen"]), (1000, "P1", 1001))
+        self.assertEqual((check["thread_id"], check["resolved"]), ("PRRT_1000", False))
         self.assertEqual(check["posts"], [{"author": "joshsny", "role": "PR author, member", "body": "We accept this risk; tracked in PLAT-9."}])
 
     def test_answered_threads_are_not_re_checked_again(self):
@@ -1552,6 +1557,37 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
     def test_recheck_markers_from_anyone_but_the_app_are_ignored(self):
         _, writes = self._run_cmd(["evaluate-gate"], self._fixture(("withdraw", "P1"), recheck_login="joshsny"))
         self.assertEqual(writes[0]["state"], "failure")
+
+    def test_post_thread_replies_resolves_withdrawn_findings_and_skips_answered_ones(self):
+        earlier = ai_review.format_thread_reply(
+            reviewer="claude",
+            model="claude-opus-5-5",
+            commit=HEAD,
+            check={"original_severity": "P1", "verdict": "keep", "severity": "P1", "reply": "Still a crash.", "seen": 3001},
+        )
+        fixture = self._base_fixture()
+        # Another run already answered finding 3000's replies up to comment 3001.
+        fixture["comments"] = [{"id": 3002, "in_reply_to_id": 3000, "user": {"login": APP_BOT, "type": "Bot"}, "body": earlier}]
+        base = {"original_severity": "P1", "severity": "P1", "reply": "Checked."}
+        checks = [
+            {**base, "finding_id": 1000, "thread_id": "PRRT_1000", "resolved": False, "seen": 1001, "verdict": "withdraw"},
+            {**base, "finding_id": 2000, "thread_id": "PRRT_2000", "resolved": True, "seen": 2001, "verdict": "withdraw"},
+            {**base, "finding_id": 4000, "thread_id": "PRRT_4000", "resolved": False, "seen": 4001, "verdict": "keep"},
+            {**base, "finding_id": 3000, "thread_id": "PRRT_3000", "resolved": False, "seen": 3001, "verdict": "withdraw"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "threads.json"
+            result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": checks}))
+            _, writes = self._run_cmd(["post-thread-replies", "--result", str(result)], fixture)
+            # A newer reply after the other run's answer still gets one.
+            checks[3]["seen"] = 3003
+            result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": [checks[3]]}))
+            _, writes_newer = self._run_cmd(["post-thread-replies", "--result", str(result)], fixture)
+        self.assertEqual(
+            [(w["kind"], w["endpoint"].rsplit("/", 2)[-2] if w["kind"] == "reply" else w.get("threadId")) for w in writes],
+            [("reply", "1000"), ("resolve", "PRRT_1000"), ("reply", "2000"), ("reply", "4000")],
+        )
+        self.assertEqual([w["kind"] for w in writes_newer], ["reply", "resolve"])
 
     def test_post_thread_replies_answers_in_the_thread(self):
         with tempfile.TemporaryDirectory() as tmp:

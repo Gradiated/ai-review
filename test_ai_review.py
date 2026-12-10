@@ -948,9 +948,9 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertEqual(gate_tokens["threads-token"]["permission-contents"], "write")
         users = [s["name"] for s in jobs["gate"]["steps"] if "steps.threads-token.outputs.token" in yaml.safe_dump(s)]
         self.assertEqual(users, ["Resolve withdrawn findings' threads"])
-        sync_step = next(s for s in jobs["gate"]["steps"] if s.get("name") == "Resolve withdrawn findings' threads")
-        self.assertTrue(sync_step["continue-on-error"])
-        self.assertIn("sync-threads", sync_step["run"])
+        resolve_step = next(s for s in jobs["gate"]["steps"] if s.get("name") == "Resolve withdrawn findings' threads")
+        self.assertTrue(resolve_step["continue-on-error"])
+        self.assertIn("resolve-threads", resolve_step["run"])
 
 
 def make_thread(
@@ -1665,53 +1665,50 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
         )
         return (APP, "Bot", "NONE", body)
 
-    def test_thread_resolution_follows_the_latest_recheck(self):
+    def test_withdrawn_findings_threads_are_resolved(self):
         p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
         reply = ("joshsny", "User", "MEMBER", "Not reachable.")
         later = ("joshsny", "User", "MEMBER", "Actually, it is.")
-        drive_by = ("someone", "User", "NONE", "+1")
         cases = {
-            "withdrawn, open": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)]), "resolve"),
-            "withdrawn, already resolved": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], resolved=True), None),
-            "withdrawn, newer reply waits for its re-check": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), later]), None),
-            "withdrawn, posted after a newer reply": (make_thread(p1, replies=[reply, later, self._recheck("withdraw", 1001)]), None),
-            "withdrawn, then anyone posts": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), drive_by]), None),
-            "kept": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)]), None),
-            "kept after the app resolved it": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), later, self._recheck("keep", 1003)], resolved=True), "unresolve"),
-            "kept, resolved by the app's login": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)], resolved=True, resolved_by=APP_BOT), "unresolve"),
-            "kept, resolved by a person": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)], resolved=True, resolved_by="joshsny"), None),
+            "withdrawn, open": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)]), True),
+            "withdrawn, already resolved": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], resolved=True), False),
+            "withdrawn, newer reply waits for its re-check": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), later]), False),
+            "withdrawn, posted after a newer reply": (make_thread(p1, replies=[reply, later, self._recheck("withdraw", 1001)]), False),
+            # Posts that never get a re-check can't hold the thread open.
+            "withdrawn, then an outsider posts": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), ("someone", "User", "NONE", "+1")]), True),
+            "withdrawn, then a bot posts": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), ("ci-bot", "Bot", "NONE", "Coverage: 90%")]), True),
+            "kept": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)]), False),
             # A stale re-check posted last doesn't override the one that answered the newest reply.
-            "newest reply's re-check wins": (make_thread(p1, replies=[reply, later, self._recheck("withdraw", 1002), self._recheck("keep", 1001, MID)]), "resolve"),
-            "marker from a person": (make_thread(p1, replies=[reply, ("joshsny", "User", "MEMBER", self._recheck("withdraw", 1001)[3])]), None),
-            "no re-check": (make_thread(p1, replies=[reply]), None),
-            "not an app finding": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], first_author="joshsny", first_type="User"), None),
+            "newest reply's re-check wins": (make_thread(p1, replies=[reply, later, self._recheck("withdraw", 1002), self._recheck("keep", 1001, MID)]), True),
+            "withdrawn, then kept": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), later, self._recheck("keep", 1003)]), False),
+            "marker from a person": (make_thread(p1, replies=[reply, ("joshsny", "User", "MEMBER", self._recheck("withdraw", 1001)[3])]), False),
+            "no re-check": (make_thread(p1, replies=[reply]), False),
+            "not an app finding": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], first_author="joshsny", first_type="User"), False),
         }
         truncated = make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)])
         truncated["comments"]["totalCount"] = 60
-        cases["more posts than fetched"] = (truncated, None)
-        for name, (thread, action) in cases.items():
+        cases["more posts than fetched"] = (truncated, False)
+        for name, (thread, resolve) in cases.items():
             with self.subTest(name):
-                changes = ai_review.thread_resolution_changes(threads=[thread], app_login=APP_BOT)
-                self.assertEqual([c["action"] for c in changes], [action] if action else [])
-                if action:
-                    self.assertEqual((changes[0]["thread_id"], changes[0]["finding_id"]), ("PRRT_1000", 1000))
+                items = ai_review.threads_to_resolve(threads=[thread], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+                self.assertEqual(items, [{"thread_id": "PRRT_1000", "finding_id": 1000}] if resolve else [])
 
-    def test_sync_threads_resolves_and_reopens_and_retries_failures(self):
+    def test_resolve_threads_counts_writers_and_retries_failures(self):
         p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
         reply = ("joshsny", "User", "MEMBER", "Not reachable.")
+        # A writer whose org membership is private shows as NONE in a public repo; their reply counts.
+        writer_reply = ("charcarr", "User", "NONE", "Still reachable from the CLI.")
         threads = [
             make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], first_id=1000),
-            make_thread(p1, replies=[reply, self._recheck("keep", 2001)], first_id=2000, resolved=True),
+            make_thread(p1, replies=[reply, self._recheck("withdraw", 2001), writer_reply], first_id=2000),
             make_thread(p1, replies=[reply, self._recheck("withdraw", 3001)], first_id=3000),
         ]
-        _, writes = self._run_cmd(["sync-threads"], self._base_fixture(threads=threads))
-        self.assertEqual(
-            [(w["kind"], w["threadId"]) for w in writes],
-            [("resolve", "PRRT_1000"), ("unresolve", "PRRT_2000"), ("resolve", "PRRT_3000")],
-        )
+        fixture = self._base_fixture(threads=threads, role="none", roles={"charcarr": "write"})
+        _, writes = self._run_cmd(["resolve-threads"], fixture)
+        self.assertEqual([(w["kind"], w["threadId"]) for w in writes], [("resolve", "PRRT_1000"), ("resolve", "PRRT_3000")])
         # One failure doesn't stop the rest; the step fails and the next gate run tries again.
-        _, writes_failed = self._run_cmd(["sync-threads"], self._base_fixture(threads=threads, fail_thread_ids=["PRRT_1000"]), returncode=1)
-        self.assertEqual([w["threadId"] for w in writes_failed], ["PRRT_2000", "PRRT_3000"])
+        _, writes_failed = self._run_cmd(["resolve-threads"], {**fixture, "fail_thread_ids": ["PRRT_1000"]}, returncode=1)
+        self.assertEqual([w["threadId"] for w in writes_failed], ["PRRT_3000"])
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, pathlib, sys

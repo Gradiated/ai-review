@@ -165,11 +165,6 @@ mutation($threadId: ID!) {
   resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
 }
 """
-UNRESOLVE_THREAD_MUTATION = """
-mutation($threadId: ID!) {
-  unresolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
-}
-"""
 
 
 class ReviewParseError(ValueError):
@@ -1175,21 +1170,27 @@ def pending_thread_checks(
     return pending
 
 
-def thread_resolution_changes(*, threads: list[dict[str, Any]], app_login: str) -> list[dict[str, Any]]:
-    """Finding threads whose resolved state should follow the latest re-check of the finding.
+def threads_to_resolve(
+    *,
+    threads: list[dict[str, Any]],
+    app_login: str,
+    pr_author: str,
+    repo_private: bool,
+) -> list[dict[str, Any]]:
+    """Open threads of findings whose latest re-check withdrew them.
 
     The latest re-check is the one that answered the newest reply (ties: the later one). A
-    withdrawn finding's thread is resolved unless anyone posted in it after the replies that
-    re-check answered; those posts wait for their own re-check. A thread the app resolved is
-    reopened when a later re-check keeps the finding. Threads a person resolved are left alone.
+    thread waits while a reply newer than that is pending its own re-check; only replies
+    pending_thread_checks would re-check count, so a bot or outsider can't hold it open.
+    The bot never reopens a thread: a kept P0/P1 blocks the gate whether or not it's resolved.
     """
     app_slug = _bare_login(app_login)
-    changes: list[dict[str, Any]] = []
+    resolve: list[dict[str, Any]] = []
     for thread in threads:
         thread_id = str(thread.get("id") or "")
         connection = thread.get("comments") or {}
         nodes = connection.get("nodes") or []
-        if not thread_id or not nodes or not _is_app_author(nodes[0].get("author") or {}, app_slug):
+        if thread.get("isResolved") or not thread_id or not nodes or not _is_app_author(nodes[0].get("author") or {}, app_slug):
             continue
         total = connection.get("totalCount")
         if isinstance(total, int) and total > len(nodes):
@@ -1198,7 +1199,7 @@ def thread_resolution_changes(*, threads: list[dict[str, Any]], app_login: str) 
         if not isinstance(finding_id, int) or not parse_rendered_finding(nodes[0].get("body") or "", with_location=False):
             continue
         latest: tuple[int, int, str] | None = None  # (seen, comment id, verdict)
-        latest_other = 0
+        latest_human = 0
         for comment in nodes[1:]:
             comment_id = comment.get("databaseId")
             if not isinstance(comment_id, int):
@@ -1207,19 +1208,11 @@ def thread_resolution_changes(*, threads: list[dict[str, Any]], app_login: str) 
                 marker = parse_thread_marker(comment.get("body") or "")
                 if marker and (latest is None or (marker["seen"], comment_id) > latest[:2]):
                     latest = (marker["seen"], comment_id, marker["verdict"])
-                continue
-            latest_other = max(latest_other, comment_id)
-        if latest is None:
-            continue
-        seen, _, verdict = latest
-        resolved = bool(thread.get("isResolved"))
-        # resolvedBy is a User, so GitHub has no way to name an app there and returns null.
-        resolver = _bare_login(((thread.get("resolvedBy") or {}).get("login")) or "")
-        if verdict == "withdraw" and not resolved and latest_other <= seen:
-            changes.append({"action": "resolve", "thread_id": thread_id, "finding_id": finding_id})
-        elif verdict == "keep" and resolved and resolver in ("", app_slug):
-            changes.append({"action": "unresolve", "thread_id": thread_id, "finding_id": finding_id})
-    return changes
+            elif _graphql_post(comment, pr_author, repo_private):
+                latest_human = max(latest_human, comment_id)
+        if latest and latest[2] == "withdraw" and latest_human <= latest[0]:
+            resolve.append({"thread_id": thread_id, "finding_id": finding_id})
+    return resolve
 
 
 def cap_thread_checks(
@@ -2241,25 +2234,30 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def cmd_sync_threads(_args: argparse.Namespace) -> int:
-    """Resolve withdrawn findings' threads and reopen ones the app resolved whose finding was kept.
-
-    Runs on every gate pass from a fresh read of the threads, so a failed change is retried.
-    """
+def cmd_resolve_threads(_args: argparse.Namespace) -> int:
+    """Resolve withdrawn findings' threads. Runs on every gate pass, so a failure is retried."""
     repo = os.environ["REPO"]
     pr = os.environ["PR"]
     token = os.environ["GH_TOKEN"]
     app_slug = os.environ["APP_SLUG"]
-    changes = thread_resolution_changes(threads=fetch_review_threads(repo, pr, token), app_login=f"{app_slug}[bot]")
+    pr_data = gh_api(f"repos/{repo}/pulls/{pr}", token=token)
+    threads = fetch_review_threads(repo, pr, token)
+    # Count the same replies as prepare does when it queues re-checks.
+    trust_writers(repo=repo, token=token, pr_data=pr_data, reviews_raw=[], discussion={"threads": threads, "issue_comments": []})
     failures = 0
-    for change in changes:
-        mutation = RESOLVE_THREAD_MUTATION if change["action"] == "resolve" else UNRESOLVE_THREAD_MUTATION
+    for item in threads_to_resolve(
+        threads=threads,
+        app_login=f"{app_slug}[bot]",
+        pr_author=(pr_data.get("user") or {}).get("login") or "",
+        repo_private=_repo_private(pr_data),
+    ):
         try:
-            gh_api("graphql", token=token, fields={"query": mutation}, graphql_vars={"threadId": change["thread_id"]})
-            print(f"{change['action'].capitalize()}d the thread of finding {change['finding_id']}.")
+            gh_api("graphql", token=token, fields={"query": RESOLVE_THREAD_MUTATION}, graphql_vars={"threadId": item["thread_id"]})
+            print(f"Resolved the thread of withdrawn finding {item['finding_id']}.")
         except RuntimeError as exc:
             failures += 1
-            print(f"Could not {change['action']} the thread of finding {change['finding_id']}: {exc}", file=sys.stderr)
+            message = f"Could not resolve the thread of withdrawn finding {item['finding_id']}: {exc}"
+            print(f"::warning::{message}" if os.environ.get("GITHUB_ACTIONS") else message, file=sys.stderr)
     return 1 if failures else 0
 
 
@@ -2622,7 +2620,7 @@ def evaluate_pr_state(
 
     # A thread re-check by the app can withdraw a blocking finding or lower it to P2/P3. The
     # re-check that answered the newest reply wins (ties: the later one), as in
-    # thread_resolution_changes, so a stale one from an overlapping run can't override it.
+    # threads_to_resolve, so a stale one from an overlapping run can't override it.
     latest_recheck: dict[Any, dict[str, Any]] = {}
     recheck_order: dict[Any, tuple[int, int]] = {}
     for c in inline_comments:
@@ -2943,7 +2941,7 @@ def main(argv: list[str] | None = None) -> int:
     post_threads_p = sub.add_parser("post-thread-replies")
     post_threads_p.add_argument("--result", required=True)
 
-    sub.add_parser("sync-threads")
+    sub.add_parser("resolve-threads")
 
     sub.add_parser("evaluate-gate")
 
@@ -2958,8 +2956,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_threads(parsed)
     if parsed.command == "post-thread-replies":
         return cmd_post_thread_replies(parsed)
-    if parsed.command == "sync-threads":
-        return cmd_sync_threads(parsed)
+    if parsed.command == "resolve-threads":
+        return cmd_resolve_threads(parsed)
     if parsed.command == "evaluate-gate":
         return cmd_evaluate_gate(parsed)
     raise AssertionError(f"Unhandled command: {parsed.command}")

@@ -104,14 +104,35 @@ jobs:
                     updatedAt
                     author { login }
                     headRepository { nameWithOwner }
+                    reviewThreads(first: 100) {
+                      totalCount
+                      nodes {
+                        isResolved
+                        comments(first: 1) { nodes { body } }
+                      }
+                    }
                     latestOpinionatedReviews(first: 100) { nodes { author { login } state } }
-                    commits(last: 1) { nodes { commit { status { context(name: "AI review passed") { state } } } } }
+                    commits(last: 1) { nodes { commit { status { context(name: "AI review passed") { state description } } } } }
                   }
                 }
               }
             }' > prs.json
           jq -r '.data.repository.pullRequests.nodes[]
-            | select(.commits.nodes[0].commit.status.context.state == "SUCCESS")
+            | select(
+                .commits.nodes[0].commit.status.context.state == "SUCCESS" or
+                (
+                  .commits.nodes[0].commit.status.context.state == "FAILURE" and
+                  ((.commits.nodes[0].commit.status.context.description // "") | startswith("Blocking P0/P1")) and
+                  .reviewThreads.totalCount > 0 and
+                  .reviewThreads.totalCount <= 100 and
+                  (
+                    [.reviewThreads.nodes[]
+                      | select((.comments.nodes[0].body // "") | test("P[01] Badge"))
+                    ] as $blk
+                    | ($blk | length) > 0 and all($blk[]; .isResolved)
+                  )
+                )
+              )
             | select(any(.latestOpinionatedReviews.nodes[];
                 .author.login == "gradiated-review" and .state == "APPROVED") | not)
             | .number' prs.json > gate_prs.txt
@@ -152,7 +173,9 @@ jobs:
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
         github.event.comment.user.type == 'User' &&
         (contains(github.event.comment.body, '@gradiated-review') ||
-          startsWith(github.event.comment.body, '/review')))
+          startsWith(github.event.comment.body, '/review') ||
+          startsWith(github.event.comment.body, '/rereview') ||
+          startsWith(github.event.comment.body, '/re-review')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:

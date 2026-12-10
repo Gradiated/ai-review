@@ -278,6 +278,7 @@ jobs:
           oauth-client-id: ${{ vars.TAILSCALE_AI_REVIEW_CLIENT_ID }}
           audience: ${{ vars.TAILSCALE_AI_REVIEW_AUDIENCE }}
           tags: tag:ai-review
+          use-cache: false
 
       - name: Run Claude /code-review
         env:
@@ -392,6 +393,7 @@ jobs:
           oauth-client-id: ${{ vars.TAILSCALE_AI_REVIEW_CLIENT_ID }}
           audience: ${{ vars.TAILSCALE_AI_REVIEW_AUDIENCE }}
           tags: tag:ai-review
+          use-cache: false
 
       - name: Run Codex exec review
         env:

@@ -31,7 +31,8 @@
 #   blocking. A run re-checks up to 4 threads per reviewer, blocking findings
 #   first; `follow-up` queues another run for any it left over. A reply another
 #   run already answered on the same commit isn't answered again, and a run
-#   overtaken by a push leaves its answers to the new commit's run. `gate` resolves
+#   overtaken by a push leaves its answers to the new commit's run (except on
+#   fork and draft PRs, which get no automatic run). `gate` resolves
 #   a withdrawn finding's thread once no newer reply is waiting for a re-check.
 name: Gradiated AI Review
 
@@ -555,7 +556,7 @@ jobs:
       needs.prepare.result == 'success' &&
       needs.prepare.outputs.run_gate == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     concurrency:
       group: ai-review-gate-eval-${{ needs.prepare.outputs.pr }}
       cancel-in-progress: false

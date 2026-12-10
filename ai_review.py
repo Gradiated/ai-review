@@ -1121,10 +1121,12 @@ def pending_thread_checks(
 
     A thread is pending when a trusted human post in it is newer (by comment id) than every
     post an earlier re-check had seen. Ordered for cap_thread_checks: blocking (P0/P1) findings
-    first, since those hold up the gate, then unresolved before resolved, then newest reply first.
+    first, since those hold up the gate, then open threads (and ones the gate resolved, which a
+    reply may be disputing) before ones a person resolved, then newest reply first.
     """
     app_slug = _bare_login(app_login)
     pending: dict[str, list[dict[str, Any]]] = {r: [] for r in REVIEWERS}
+    person_resolved: dict[int, bool] = {}
     for thread in threads:
         nodes = (thread.get("comments") or {}).get("nodes") or []
         if not nodes or not _is_app_author(nodes[0].get("author") or {}, app_slug):
@@ -1151,6 +1153,8 @@ def pending_thread_checks(
                 latest_human = max(latest_human, int(comment.get("databaseId") or 0))
         if latest_human <= seen:
             continue
+        # resolvedBy is a User, so it's null when the gate (an app) resolved the thread.
+        person_resolved[finding_id] = bool(thread.get("isResolved")) and bool((thread.get("resolvedBy") or {}).get("login"))
         pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
             {
                 "finding_id": finding_id,
@@ -1166,7 +1170,9 @@ def pending_thread_checks(
         )
 
     for reviewer in REVIEWERS:
-        pending[reviewer].sort(key=lambda i: (i["severity"] not in BLOCKING_SEVERITIES, i["resolved"], -i["seen"]))
+        pending[reviewer].sort(
+            key=lambda i: (i["severity"] not in BLOCKING_SEVERITIES, person_resolved[i["finding_id"]], -i["seen"])
+        )
     return pending
 
 
@@ -2200,19 +2206,22 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         raise RuntimeError(f"Unknown reviewer in thread re-check results: {reviewer!r}")
     commit = str(data.get("commit") or "")
     try:
-        head = str((((gh_api(f"repos/{repo}/pulls/{pr}", token=token) or {}).get("head")) or {}).get("sha") or "")
+        pr_data = gh_api(f"repos/{repo}/pulls/{pr}", token=token) or {}
     except (RuntimeError, ValueError) as exc:
-        head = ""
+        pr_data = {}
         print(f"Could not read the PR head, so answering anyway: {exc}", file=sys.stderr)
-    if head and commit and head != commit:
-        # The run for the new head re-checks these replies itself; an answer about older code
-        # posted after its answer would count as the latest re-check.
+    head = str((pr_data.get("head") or {}).get("sha") or "")
+    # A push to a same-repo, non-draft PR starts a run that re-checks these replies itself, and an
+    # answer about older code posted after its answer would count as the latest re-check. Fork
+    # and draft PRs get no such run, so they're answered here.
+    follows = ((pr_data.get("head") or {}).get("repo") or {}).get("full_name") == repo and not pr_data.get("draft")
+    if head and commit and head != commit and follows:
         print(f"PR #{pr} moved from {commit[:7]} to {head[:7]}; leaving these replies to the run for {head[:7]}.")
         write_github_outputs({"replied": "false"})
         return 0
     answered = answered_thread_checks(repo, pr, token, os.environ.get("APP_SLUG", ""))
     failures = 0
-    progress = 0
+    posted = 0
     for check in data.get("checks") or []:
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
@@ -2226,7 +2235,6 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         # commit, or newer ones on any commit, so this answer adds nothing or is already stale.
         if any(s > seen or (s == seen and c == commit) for c, s in answered.get(finding_id, [])):
             print(f"Finding {finding_id}'s replies were already re-checked by another run; not answering again.")
-            progress += 1  # Answered all the same, so the follow-up run still has something to build on.
             continue
         body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=commit, check=check)
         try:
@@ -2236,13 +2244,14 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
                 method="POST",
                 json_body={"body": body},
             )
-            progress += 1
+            posted += 1
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
     # The gate job resolves withdrawn findings' threads; this job's token can't (see review.yml).
-    # A follow-up run for threads this run left over is queued only after progress, so it can't loop.
-    write_github_outputs({"replied": "true" if progress else "false"})
+    # A follow-up run for threads this run left over is queued only after it posted an answer, so
+    # it can't loop, even on a thread too long for prepare to see the other run's answer.
+    write_github_outputs({"replied": "true" if posted else "false"})
     return 1 if failures else 0
 
 

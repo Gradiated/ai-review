@@ -1463,18 +1463,20 @@ class ThreadRecheckTests(unittest.TestCase):
     def test_thread_checks_put_blocking_findings_first_and_count_the_rest(self):
         reply = [("alice", "User", "MEMBER", "Accepted.")]
         threads = []
-        for i in range(4):  # Newer replies than the threads below, but resolved P3s.
+        for i in range(4):  # Newer replies than the threads below, but P3s a person resolved.
             nit = ai_review.format_finding_markdown("claude", make_finding("P3", f"Nit {i}"))
-            threads.append(make_thread(nit, first_id=1000 * (i + 2), replies=reply, resolved=True))
+            threads.append(make_thread(nit, first_id=1000 * (i + 2), replies=reply, resolved=True, resolved_by="alice"))
         threads.append(make_thread(ai_review.format_finding_markdown("claude", make_finding("P2", "Open nit")), first_id=500, replies=reply))
+        # The gate resolved this one (resolvedBy is null for an app); a reply there may dispute that.
+        threads.append(make_thread(ai_review.format_finding_markdown("claude", make_finding("P2", "Disputed")), first_id=400, replies=reply, resolved=True))
         threads.append(make_thread(ai_review.format_finding_markdown("claude", make_finding("P1", "Bug")), first_id=100, replies=reply))
         threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", "No reply")), first_id=50))
         pending = ai_review.pending_thread_checks(threads=threads, app_login=APP_BOT, pr_author="joshsny", repo_private=False)
-        self.assertEqual([c["title"] for c in pending["claude"]], ["Bug", "Open nit", "Nit 3", "Nit 2", "Nit 1", "Nit 0"])
+        self.assertEqual([c["title"] for c in pending["claude"]], ["Bug", "Open nit", "Disputed", "Nit 3", "Nit 2", "Nit 1", "Nit 0"])
         self.assertEqual(pending["codex"], [])  # No replies, nothing to re-check.
         kept, deferred = ai_review.cap_thread_checks(pending)
-        self.assertEqual([c["title"] for c in kept["claude"]], ["Bug", "Open nit", "Nit 3", "Nit 2"])
-        self.assertEqual((kept["codex"], deferred), ([], 2))
+        self.assertEqual([c["title"] for c in kept["claude"]], ["Bug", "Open nit", "Disputed", "Nit 3"])
+        self.assertEqual((kept["codex"], deferred), ([], 3))
 
     def test_render_thread_check_prompt(self):
         item = {
@@ -1632,12 +1634,20 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
         # A newer reply after the other run's answer still gets one.
         _, writes_newer = run([{**checks[1], "seen": 3003}], 0)
         self.assertEqual([w["endpoint"].rsplit("/", 2)[-2] for w in writes_newer], ["3000"])
-        # Replies another run already answered still count as progress for the follow-up run.
+        # Skipping isn't progress: on a thread too long for prepare to see the other answer,
+        # counting it would queue follow-up runs forever.
         out_skipped, writes_skipped = run([checks[1]], 0)
-        self.assertEqual((out_skipped["replied"], writes_skipped), ("true", []))
-        # Once the PR has moved on, the run for the new head answers instead.
+        self.assertEqual((out_skipped["replied"], writes_skipped), ("false", []))
+        # Once the PR has moved on, the run for the new head answers instead...
         out_moved, writes_moved = run([checks[0]], 0, commit=MID)
         self.assertEqual((out_moved["replied"], writes_moved), ("false", []))
+        # ...except on fork and draft PRs, which get no automatic run for it.
+        for overrides in ({"head_repo": "someone/gradiated"}, {"draft": True}):
+            with self.subTest(overrides):
+                fixture.update(overrides)
+                out_fork, writes_fork = run([checks[0]], 0, commit=MID)
+                self.assertEqual((out_fork["replied"], [w["kind"] for w in writes_fork]), ("true", ["reply"]))
+                fixture.update(head_repo="Gradiated/gradiated", draft=False)
 
     def test_post_thread_replies_answers_in_the_thread(self):
         with tempfile.TemporaryDirectory() as tmp:

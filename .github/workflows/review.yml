@@ -29,7 +29,11 @@
 #   prepare then has the reviewer that raised each replied-to finding re-check
 #   just that thread and answer in it; a withdrawn or downgraded P0/P1 stops
 #   blocking. A run re-checks up to 4 threads per reviewer, blocking findings
-#   first; `follow-up` queues another run for any it left over.
+#   first; `follow-up` queues another run for any it left over. A reply another
+#   run already answered on the same commit isn't answered again, and a run
+#   overtaken by a push leaves its answers to the new commit's run (except on
+#   fork and draft PRs, which get no automatic run). `gate` resolves
+#   a withdrawn finding's thread once no newer reply is waiting for a re-check.
 name: Gradiated AI Review
 
 on:
@@ -385,6 +389,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           [ -f "$RUNNER_TEMP/review-work/ai_review.py" ] || exit 0
           python3 "$RUNNER_TEMP/review-work/ai_review.py" post-thread-replies \
@@ -532,6 +537,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           [ -f "$RUNNER_TEMP/review-work/ai_review.py" ] || exit 0
           python3 "$RUNNER_TEMP/review-work/ai_review.py" post-thread-replies \
@@ -573,7 +579,7 @@ jobs:
       needs.prepare.result == 'success' &&
       needs.prepare.outputs.run_gate == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     concurrency:
       group: ai-review-gate-eval-${{ needs.prepare.outputs.pr }}
       cancel-in-progress: false
@@ -621,3 +627,17 @@ jobs:
           CLAUDE_JOB_RESULT: ${{ needs.prepare.outputs.run_claude == 'true' && needs.claude-review.result || '' }}
           CODEX_JOB_RESULT: ${{ needs.prepare.outputs.run_codex == 'true' && needs.codex-review.result || '' }}
         run: python3 "$RUNNER_TEMP/review-work/ai_review.py" evaluate-gate
+
+      # After the gate, so a slow GitHub can't run the job out of time before it evaluates.
+      # Failures show as warnings and are retried on the next gate run. GitHub doesn't
+      # document what an app token needs to resolve threads; if pull-requests write isn't
+      # enough, give this step its own token with contents write, not the reviewer jobs,
+      # which mint their tokens on runners where the model has just run.
+      - name: Resolve withdrawn findings' threads
+        if: ${{ !cancelled() && steps.app-token.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: python3 "$RUNNER_TEMP/review-work/ai_review.py" resolve-threads

@@ -40,11 +40,14 @@ on:
 permissions: {}
 
 concurrency:
+  # Comments and replies get a group of their own, so they never wait behind or
+  # cancel a review, and replies on different PRs never cancel each other.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
-        format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
+        (github.event_name == 'pull_request_review_comment' && format('ai-review-reply-{0}', github.event.comment.id) ||
+          format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr)))
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
 
@@ -66,7 +69,7 @@ jobs:
 
 ### Public repositories (`workflow_run` + `ai-review-trigger.yml`)
 
-GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs. Also add `pull_request_review_comment: types: [created]` to `ai-review-gate.yml`'s triggers so replies on findings get re-checked.
+GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs. Also add `pull_request_review_comment: types: [created]` to `ai-review-gate.yml`'s triggers so replies on findings get re-checked, and give it its own concurrency group per comment, as in the private template (`format('ai-review-reply-{0}', github.event.comment.id)`). Otherwise reply events fall into one group shared by every PR, and replies on different PRs can cancel each other.
 
 ## Repository prerequisites
 

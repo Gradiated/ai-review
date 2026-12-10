@@ -907,6 +907,14 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", dispatch["if"])
         self.assertNotIn("secrets.", reply_text)
         self.assertIn("--ref main -f pr=\"$PR\" -f mode=review", reply_text)
+        # The follow-up dispatch has no secrets and runs only after a re-check reply was posted.
+        follow_up = jobs["follow-up"]
+        self.assertNotIn("environment", follow_up)
+        self.assertEqual(follow_up["permissions"], {"actions": "write"})
+        self.assertIn("needs.prepare.outputs.threads_deferred == 'true'", follow_up["if"])
+        self.assertIn("needs.claude-review.outputs.replied == 'true'", follow_up["if"])
+        self.assertIn("--ref main -f pr=\"$PR\" -f mode=review", follow_up["steps"][0]["run"])
+        self.assertNotIn("secrets.", yaml.safe_dump(follow_up))
         # Ensure LLM execution steps do not receive GitHub App private key or GH_TOKEN.
         for step_name in (
             "- name: Run Claude /code-review",
@@ -1392,6 +1400,18 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
                 out_other, _ = self._run_cmd(["prepare"], {**fixture, "visibility": visibility}, {"EVENT": "workflow_dispatch"})
                 self.assertEqual(out_other["claude_threads"], "")
 
+    def test_replies_beyond_the_cap_queue_a_follow_up_run(self):
+        fixture = self._blocked_on_head_fixture([("joshsny", "User", "MEMBER", "Accepted risk.")])
+        out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch"})
+        self.assertEqual(out["threads_deferred"], "false")
+        for i in range(4):
+            nit = ai_review.format_finding_markdown("claude", make_finding("P3", f"Nit {i}"))
+            fixture["threads"].append(make_thread(nit, first_id=2000 + 10 * i, replies=[("joshsny", "User", "MEMBER", "Won't fix.")]))
+        out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch"})
+        # The P1 goes first even though its reply is the oldest; the oldest P3 waits.
+        self.assertEqual([c["finding_id"] for c in json.loads(out["claude_threads"])], [1000, 2030, 2020, 2010])
+        self.assertEqual(out["threads_deferred"], "true")
+
     def test_gate_only_mode_still_re_checks_threads(self):
         # A gate-only run can replace a reply's queued review run, so it must handle the reply itself.
         fixture = self._blocked_on_head_fixture([("joshsny", "User", "MEMBER", "Accepted risk.")])
@@ -1402,15 +1422,21 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
 
 
 class ThreadRecheckTests(unittest.TestCase):
-    def test_pending_thread_checks_caps_and_orders_by_latest_reply(self):
+    def test_thread_checks_put_blocking_findings_first_and_count_the_rest(self):
+        reply = [("alice", "User", "MEMBER", "Accepted.")]
         threads = []
-        for i in range(6):
-            body = ai_review.format_finding_markdown("codex", make_finding("P2", f"Nit {i}"))
-            threads.append(make_thread(body, first_id=100 * (i + 1), replies=[("alice", "User", "MEMBER", f"Reply {i}")]))
-        threads.append(make_thread(ai_review.format_finding_markdown("claude", make_finding("P1", "Bug")), first_id=50))
+        for i in range(4):  # Newer replies than the threads below, but resolved P3s.
+            nit = ai_review.format_finding_markdown("claude", make_finding("P3", f"Nit {i}"))
+            threads.append(make_thread(nit, first_id=1000 * (i + 2), replies=reply, resolved=True))
+        threads.append(make_thread(ai_review.format_finding_markdown("claude", make_finding("P2", "Open nit")), first_id=500, replies=reply))
+        threads.append(make_thread(ai_review.format_finding_markdown("claude", make_finding("P1", "Bug")), first_id=100, replies=reply))
+        threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", "No reply")), first_id=50))
         pending = ai_review.pending_thread_checks(threads=threads, app_login=APP_BOT, pr_author="joshsny", repo_private=False)
-        self.assertEqual(pending["claude"], [])  # No replies, nothing to re-check.
-        self.assertEqual([c["title"] for c in pending["codex"]], ["Nit 5", "Nit 4", "Nit 3", "Nit 2"])
+        self.assertEqual([c["title"] for c in pending["claude"]], ["Bug", "Open nit", "Nit 3", "Nit 2", "Nit 1", "Nit 0"])
+        self.assertEqual(pending["codex"], [])  # No replies, nothing to re-check.
+        kept, deferred = ai_review.cap_thread_checks(pending)
+        self.assertEqual([c["title"] for c in kept["claude"]], ["Bug", "Open nit", "Nit 3", "Nit 2"])
+        self.assertEqual((kept["codex"], deferred), ([], 2))
 
     def test_render_thread_check_prompt(self):
         item = {
@@ -1532,7 +1558,11 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
                     }
                 )
             )
-            _, writes = self._run_cmd(["post-thread-replies", "--result", str(result)], self._base_fixture())
+            out, writes = self._run_cmd(["post-thread-replies", "--result", str(result)], self._base_fixture())
+            result.write_text(json.dumps({"reviewer": "claude", "checks": [{"finding_id": 2000, "error": "timed out"}]}))
+            out_none, writes_none = self._run_cmd(["post-thread-replies", "--result", str(result)], self._base_fixture())
+        # `replied` gates the follow-up run, so a run that answered nothing can't queue another.
+        self.assertEqual((out["replied"], out_none["replied"], writes_none), ("true", "false", []))
         self.assertEqual([(w["kind"], w["endpoint"]) for w in writes], [("reply", "repos/Gradiated/gradiated/pulls/42/comments/1000/replies")])
         self.assertIn("Withdrawn. It no longer blocks merging.", writes[0]["json"]["body"])
         self.assertEqual(ai_review.parse_thread_marker(writes[0]["json"]["body"])["verdict"], "withdraw")

@@ -1378,10 +1378,13 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
                 out_other, _ = self._run_cmd(["prepare"], {**fixture, "visibility": visibility}, {"EVENT": "workflow_dispatch"})
                 self.assertEqual(out_other["claude_threads"], "")
 
-    def test_gate_only_mode_does_not_re_check_threads(self):
+    def test_gate_only_mode_still_re_checks_threads(self):
+        # A gate-only run can replace a reply's queued review run, so it must handle the reply itself.
         fixture = self._blocked_on_head_fixture([("joshsny", "User", "MEMBER", "Accepted risk.")])
         out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch", "MODE": "gate-only"})
-        self.assertEqual(out["claude_threads"], "")
+        self.assertEqual((out["run_claude"], out["run_codex"]), ("false", "false"))
+        [check] = json.loads(out["claude_threads"])
+        self.assertEqual(check["finding_id"], 1000)
 
 
 class ThreadRecheckTests(unittest.TestCase):

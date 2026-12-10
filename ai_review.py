@@ -143,6 +143,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           originalLine
           resolvedBy { login }
           comments(first: 50) {
+            totalCount
             nodes {
               author { __typename login }
               databaseId
@@ -162,6 +163,11 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
 RESOLVE_THREAD_MUTATION = """
 mutation($threadId: ID!) {
   resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
+}
+"""
+UNRESOLVE_THREAD_MUTATION = """
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
 }
 """
 
@@ -1153,7 +1159,6 @@ def pending_thread_checks(
         pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
             {
                 "finding_id": finding_id,
-                "thread_id": str(thread.get("id") or ""),
                 "severity": parsed["severity"],
                 "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
                 "body": _truncate(parsed["body"]),
@@ -1168,6 +1173,53 @@ def pending_thread_checks(
     for reviewer in REVIEWERS:
         pending[reviewer].sort(key=lambda i: (i["severity"] not in BLOCKING_SEVERITIES, i["resolved"], -i["seen"]))
     return pending
+
+
+def thread_resolution_changes(*, threads: list[dict[str, Any]], app_login: str) -> list[dict[str, Any]]:
+    """Finding threads whose resolved state should follow the latest re-check of the finding.
+
+    The latest re-check is the one that answered the newest reply (ties: the later one). A
+    withdrawn finding's thread is resolved unless anyone posted in it after the replies that
+    re-check answered; those posts wait for their own re-check. A thread the app resolved is
+    reopened when a later re-check keeps the finding. Threads a person resolved are left alone.
+    """
+    app_slug = _bare_login(app_login)
+    changes: list[dict[str, Any]] = []
+    for thread in threads:
+        thread_id = str(thread.get("id") or "")
+        connection = thread.get("comments") or {}
+        nodes = connection.get("nodes") or []
+        if not thread_id or not nodes or not _is_app_author(nodes[0].get("author") or {}, app_slug):
+            continue
+        total = connection.get("totalCount")
+        if isinstance(total, int) and total > len(nodes):
+            continue  # The newest posts weren't fetched, so what's current is unknown.
+        finding_id = nodes[0].get("databaseId")
+        if not isinstance(finding_id, int) or not parse_rendered_finding(nodes[0].get("body") or "", with_location=False):
+            continue
+        latest: tuple[int, int, str] | None = None  # (seen, comment id, verdict)
+        latest_other = 0
+        for comment in nodes[1:]:
+            comment_id = comment.get("databaseId")
+            if not isinstance(comment_id, int):
+                continue
+            if _is_app_author(comment.get("author") or {}, app_slug):
+                marker = parse_thread_marker(comment.get("body") or "")
+                if marker and (latest is None or (marker["seen"], comment_id) > latest[:2]):
+                    latest = (marker["seen"], comment_id, marker["verdict"])
+                continue
+            latest_other = max(latest_other, comment_id)
+        if latest is None:
+            continue
+        seen, _, verdict = latest
+        resolved = bool(thread.get("isResolved"))
+        # resolvedBy is a User, so GitHub has no way to name an app there and returns null.
+        resolver = _bare_login(((thread.get("resolvedBy") or {}).get("login")) or "")
+        if verdict == "withdraw" and not resolved and latest_other <= seen:
+            changes.append({"action": "resolve", "thread_id": thread_id, "finding_id": finding_id})
+        elif verdict == "keep" and resolved and resolver in ("", app_slug):
+            changes.append({"action": "unresolve", "thread_id": thread_id, "finding_id": finding_id})
+    return changes
 
 
 def cap_thread_checks(
@@ -2092,8 +2144,6 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                 verdict = parse_thread_verdict(raw, item["severity"])
                 return {
                     "finding_id": item["finding_id"],
-                    "thread_id": item.get("thread_id") or "",
-                    "resolved": bool(item.get("resolved")),
                     "seen": item["seen"],
                     "original_severity": item["severity"],
                     **verdict,
@@ -2117,8 +2167,8 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
     return 0 if done else 1
 
 
-def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dict[int, int]:
-    """Latest `seen` comment id each finding's re-checks have answered, by finding comment id.
+def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dict[int, list[tuple[str, int]]]:
+    """The (commit, `seen` comment id) of each re-check the app posted, by finding comment id.
 
     Best effort: with no app slug, or if the comments can't be read, nothing counts as answered.
     """
@@ -2129,7 +2179,7 @@ def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dic
     except RuntimeError as exc:
         print(f"Could not read earlier re-checks, so none are skipped: {exc}", file=sys.stderr)
         return {}
-    answered: dict[int, int] = {}
+    answered: dict[int, list[tuple[str, int]]] = {}
     for comment in comments:
         if not isinstance(comment, dict):
             continue
@@ -2139,7 +2189,7 @@ def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dic
             continue
         marker = parse_thread_marker(comment.get("body") or "")
         if marker:
-            answered[parent] = max(answered.get(parent, 0), marker["seen"])
+            answered.setdefault(parent, []).append((str(marker.get("commit") or ""), marker["seen"]))
     return answered
 
 
@@ -2155,6 +2205,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     reviewer = data.get("reviewer")
     if reviewer not in REVIEWERS:
         raise RuntimeError(f"Unknown reviewer in thread re-check results: {reviewer!r}")
+    commit = str(data.get("commit") or "")
     answered = answered_thread_checks(repo, pr, token, os.environ.get("APP_SLUG", ""))
     failures = 0
     posted = 0
@@ -2162,11 +2213,17 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
             continue  # Left unanswered, so the next run picks the thread up again.
-        if answered.get(finding_id, 0) >= int(check.get("seen") or 0):
-            # Another run (e.g. an overlapping `@gradiated-review` one) already answered these replies.
-            print(f"Finding {finding_id} was already re-checked by another run; not answering again.")
+        seen = check.get("seen")
+        if not isinstance(seen, int) or isinstance(seen, bool) or seen <= 0:
+            failures += 1
+            print(f"Re-check of finding {finding_id} has no valid `seen` comment id; not answering.", file=sys.stderr)
             continue
-        body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=str(data.get("commit") or ""), check=check)
+        # An overlapping run (e.g. an `@gradiated-review` one) answered these replies on this
+        # commit, or newer ones on any commit, so this answer adds nothing or is already stale.
+        if any(s > seen or (s == seen and c == commit) for c, s in answered.get(finding_id, [])):
+            print(f"Finding {finding_id}'s replies were already re-checked by another run; not answering again.")
+            continue
+        body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=commit, check=check)
         try:
             gh_api(
                 f"repos/{repo}/pulls/{pr}/comments/{finding_id}/replies",
@@ -2178,16 +2235,31 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
-            continue
-        # A withdrawn finding needs nothing more, so close its thread for repos that require resolved threads.
-        thread_id = str(check.get("thread_id") or "")
-        if check["verdict"] == "withdraw" and thread_id and not check.get("resolved"):
-            try:
-                gh_api("graphql", token=token, fields={"query": RESOLVE_THREAD_MUTATION}, graphql_vars={"threadId": thread_id})
-            except RuntimeError as exc:
-                print(f"Withdrew finding {finding_id} but could not resolve its thread: {exc}", file=sys.stderr)
+    # The gate job resolves withdrawn findings' threads; this job's token can't (see review.yml).
     # A follow-up run for threads this run left over is queued only after progress, so it can't loop.
     write_github_outputs({"replied": "true" if posted else "false"})
+    return 1 if failures else 0
+
+
+def cmd_sync_threads(_args: argparse.Namespace) -> int:
+    """Resolve withdrawn findings' threads and reopen ones the app resolved whose finding was kept.
+
+    Runs on every gate pass from a fresh read of the threads, so a failed change is retried.
+    """
+    repo = os.environ["REPO"]
+    pr = os.environ["PR"]
+    token = os.environ["GH_TOKEN"]
+    app_slug = os.environ["APP_SLUG"]
+    changes = thread_resolution_changes(threads=fetch_review_threads(repo, pr, token), app_login=f"{app_slug}[bot]")
+    failures = 0
+    for change in changes:
+        mutation = RESOLVE_THREAD_MUTATION if change["action"] == "resolve" else UNRESOLVE_THREAD_MUTATION
+        try:
+            gh_api("graphql", token=token, fields={"query": mutation}, graphql_vars={"threadId": change["thread_id"]})
+            print(f"{change['action'].capitalize()}d the thread of finding {change['finding_id']}.")
+        except RuntimeError as exc:
+            failures += 1
+            print(f"Could not {change['action']} the thread of finding {change['finding_id']}: {exc}", file=sys.stderr)
     return 1 if failures else 0
 
 
@@ -2548,14 +2620,18 @@ def evaluate_pr_state(
         elif c.get("login") == LEGACY_CODEX_BOT and c.get("commit"):
             legacy_codex_blocking_commits.append(str(c["commit"]))
 
-    # A thread re-check by the app can withdraw a blocking finding or lower it to P2/P3; the
-    # latest re-check in each thread wins. Comments arrive in ascending id order.
+    # A thread re-check by the app can withdraw a blocking finding or lower it to P2/P3. The
+    # re-check that answered the newest reply wins (ties: the later one), as in
+    # thread_resolution_changes, so a stale one from an overlapping run can't override it.
     latest_recheck: dict[Any, dict[str, Any]] = {}
+    recheck_order: dict[Any, tuple[int, int]] = {}
     for c in inline_comments:
         if c.get("reply") is not None and c.get("login") == app_login:
             recheck = parse_thread_marker(c.get("body") or "")
-            if recheck:
+            order = (recheck["seen"], int(c.get("id") or 0)) if recheck else None
+            if order and order >= recheck_order.get(c["reply"], (0, 0)):
                 latest_recheck[c["reply"]] = recheck
+                recheck_order[c["reply"]] = order
     cleared_by_review: dict[Any, int] = {}
     for c in inline_comments:
         if c.get("reply") is not None or c.get("login") != app_login or c.get("id") is None:
@@ -2867,6 +2943,8 @@ def main(argv: list[str] | None = None) -> int:
     post_threads_p = sub.add_parser("post-thread-replies")
     post_threads_p.add_argument("--result", required=True)
 
+    sub.add_parser("sync-threads")
+
     sub.add_parser("evaluate-gate")
 
     parsed = parser.parse_args(argv)
@@ -2880,6 +2958,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_threads(parsed)
     if parsed.command == "post-thread-replies":
         return cmd_post_thread_replies(parsed)
+    if parsed.command == "sync-threads":
+        return cmd_sync_threads(parsed)
     if parsed.command == "evaluate-gate":
         return cmd_evaluate_gate(parsed)
     raise AssertionError(f"Unhandled command: {parsed.command}")

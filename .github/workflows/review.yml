@@ -29,9 +29,10 @@
 #   prepare then has the reviewer that raised each replied-to finding re-check
 #   just that thread and answer in it; a withdrawn or downgraded P0/P1 stops
 #   blocking. A run re-checks up to 4 threads per reviewer, blocking findings
-#   first; `follow-up` queues another run for any it left over. A withdrawn
-#   finding's thread is resolved, and a reply another run already answered
-#   isn't answered again.
+#   first; `follow-up` queues another run for any it left over. A reply another
+#   run already answered on the same commit isn't answered again. `gate` resolves
+#   a withdrawn finding's thread (unless someone posted after the replies that
+#   re-check answered) and reopens one it resolved if a later re-check keeps it.
 name: Gradiated AI Review
 
 on:
@@ -591,6 +592,28 @@ jobs:
           curl -fsSL --retry 3 --retry-all-errors \
             "https://raw.githubusercontent.com/${WORKFLOW_REPO}/${WORKFLOW_SHA}/ai_review.py" \
             -o "$RUNNER_TEMP/review-work/ai_review.py"
+
+      # GitHub doesn't document what an app token needs to resolve review threads, and
+      # pull-requests write alone may not do it, so this token also asks for contents
+      # write. Only this job, which runs no model, gets it: the reviewer jobs mint their
+      # tokens on runners where the model has just run. Failures are retried next gate run.
+      - name: Create thread-resolution token
+        id: threads-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.AI_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-contents: write
+
+      - name: Resolve withdrawn findings' threads
+        if: steps.threads-token.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.threads-token.outputs.token }}
+          APP_SLUG: ${{ steps.threads-token.outputs.app-slug }}
+        run: python3 "$RUNNER_TEMP/review-work/ai_review.py" sync-threads
 
       - name: Evaluate AI reviews and approve
         env:

@@ -102,9 +102,13 @@ elif "/issues/" in endpoint and endpoint.endswith("/comments"):
     print(json.dumps([fixture.get("issue_comments", [])]))
 elif endpoint.endswith("/comments"):
     print(json.dumps([fixture["comments"]]))
-elif endpoint == "graphql" and "resolveReviewThread" in (fields or {}).get("query", ""):
-    record("resolve")
-    print(json.dumps({"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}}))
+elif endpoint == "graphql" and "ReviewThread(input" in (fields or {}).get("query", ""):
+    kind = "unresolve" if "unresolveReviewThread" in fields["query"] else "resolve"
+    if fields.get("threadId") in (fixture.get("fail_thread_ids") or []):
+        sys.stderr.write("gh: Resource not accessible by integration\n")
+        sys.exit(1)
+    record(kind)
+    print(json.dumps({"data": {kind + "ReviewThread": {"thread": {"isResolved": kind == "resolve"}}}}))
 elif endpoint == "graphql":
     if fixture.get("graphql_error"):
         sys.stderr.write("gh: GraphQL error\n")
@@ -406,7 +410,7 @@ class ParserTests(unittest.TestCase):
 class GhHarness:
     """Runs ai_review.py subcommands against a fake `gh` that serves fixture.json."""
 
-    def _run_cmd(self, cmd_args, fixture, extra_env=None):
+    def _run_cmd(self, cmd_args, fixture, extra_env=None, returncode=0):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "fixture.json").write_text(json.dumps(fixture))
@@ -436,7 +440,7 @@ class GhHarness:
                 text=True,
                 timeout=20,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(proc.returncode, returncode, proc.stderr + proc.stdout)
             outputs = {}
             for line in out_file.read_text().splitlines():
                 if "=" in line:
@@ -934,6 +938,19 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
             self.assertNotIn("AI_REVIEW_APP_PRIVATE_KEY", block)
             self.assertNotIn("GH_TOKEN", block)
             self.assertNotIn("github.token", block)
+        # Tokens minted where a model ran can't write repo contents; only the gate's thread step can.
+        for job_name in ("prepare", "claude-review", "codex-review"):
+            for step in jobs[job_name]["steps"]:
+                if "create-github-app-token" in str(step.get("uses")):
+                    self.assertNotIn("permission-contents", step["with"])
+        gate_tokens = {s["id"]: s["with"] for s in jobs["gate"]["steps"] if "create-github-app-token" in str(s.get("uses"))}
+        self.assertNotIn("permission-contents", gate_tokens["app-token"])
+        self.assertEqual(gate_tokens["threads-token"]["permission-contents"], "write")
+        users = [s["name"] for s in jobs["gate"]["steps"] if "steps.threads-token.outputs.token" in yaml.safe_dump(s)]
+        self.assertEqual(users, ["Resolve withdrawn findings' threads"])
+        sync_step = next(s for s in jobs["gate"]["steps"] if s.get("name") == "Resolve withdrawn findings' threads")
+        self.assertTrue(sync_step["continue-on-error"])
+        self.assertIn("sync-threads", sync_step["run"])
 
 
 def make_thread(
@@ -1358,7 +1375,8 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
         self.assertEqual([w for w in writes if w["kind"] == "status"], [])
         [check] = json.loads(out["claude_threads"])
         self.assertEqual((check["finding_id"], check["severity"], check["seen"]), (1000, "P1", 1001))
-        self.assertEqual((check["thread_id"], check["resolved"]), ("PRRT_1000", False))
+        self.assertEqual(check["resolved"], False)
+        self.assertNotIn("thread_id", check)
         self.assertEqual(check["posts"], [{"author": "joshsny", "role": "PR author, member", "body": "We accept this risk; tracked in PLAT-9."}])
 
     def test_answered_threads_are_not_re_checked_again(self):
@@ -1554,40 +1572,62 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
                 self.assertEqual(writes[1]["event"], "COMMENT")
                 self.assertIn("reply on the finding", writes[1]["body"])
 
+    def test_stale_recheck_posted_last_does_not_override_a_newer_one(self):
+        fixture = self._fixture(("withdraw", "P1"))
+        stale = ai_review.format_thread_reply(
+            reviewer="claude",
+            model="claude-opus-5-5",
+            commit=MID,
+            check={"original_severity": "P1", "verdict": "keep", "severity": "P1", "reply": "ok", "seen": 1000},
+        )
+        fixture["comments"].append({"id": 1003, "pull_request_review_id": 13, "user": {"login": APP_BOT}, "in_reply_to_id": 1000, "original_commit_id": HEAD, "body": stale})
+        _, writes = self._run_cmd(["evaluate-gate"], fixture)
+        self.assertEqual(writes[0]["state"], "success")
+
     def test_recheck_markers_from_anyone_but_the_app_are_ignored(self):
         _, writes = self._run_cmd(["evaluate-gate"], self._fixture(("withdraw", "P1"), recheck_login="joshsny"))
         self.assertEqual(writes[0]["state"], "failure")
 
-    def test_post_thread_replies_resolves_withdrawn_findings_and_skips_answered_ones(self):
-        earlier = ai_review.format_thread_reply(
-            reviewer="claude",
-            model="claude-opus-5-5",
-            commit=HEAD,
-            check={"original_severity": "P1", "verdict": "keep", "severity": "P1", "reply": "Still a crash.", "seen": 3001},
-        )
+    def test_post_thread_replies_skips_replies_answered_on_the_same_commit(self):
+        def earlier(commit, seen):
+            return ai_review.format_thread_reply(
+                reviewer="claude",
+                model="claude-opus-5-5",
+                commit=commit,
+                check={"original_severity": "P1", "verdict": "keep", "severity": "P1", "reply": "Still a crash.", "seen": seen},
+            )
+
         fixture = self._base_fixture()
-        # Another run already answered finding 3000's replies up to comment 3001.
-        fixture["comments"] = [{"id": 3002, "in_reply_to_id": 3000, "user": {"login": APP_BOT, "type": "Bot"}, "body": earlier}]
-        base = {"original_severity": "P1", "severity": "P1", "reply": "Checked."}
-        checks = [
-            {**base, "finding_id": 1000, "thread_id": "PRRT_1000", "resolved": False, "seen": 1001, "verdict": "withdraw"},
-            {**base, "finding_id": 2000, "thread_id": "PRRT_2000", "resolved": True, "seen": 2001, "verdict": "withdraw"},
-            {**base, "finding_id": 4000, "thread_id": "PRRT_4000", "resolved": False, "seen": 4001, "verdict": "keep"},
-            {**base, "finding_id": 3000, "thread_id": "PRRT_3000", "resolved": False, "seen": 3001, "verdict": "withdraw"},
+        # Other runs already answered finding 3000's replies up to comment 3001 on HEAD, finding
+        # 5000's up to 5001 on an older commit, and finding 8000's up to a newer reply, 8002.
+        fixture["comments"] = [
+            {"id": 3002, "in_reply_to_id": 3000, "user": {"login": APP_BOT, "type": "Bot"}, "body": earlier(HEAD, 3001)},
+            {"id": 5002, "in_reply_to_id": 5000, "user": {"login": APP_BOT, "type": "Bot"}, "body": earlier(MID, 5001)},
+            {"id": 8003, "in_reply_to_id": 8000, "user": {"login": APP_BOT, "type": "Bot"}, "body": earlier(MID, 8002)},
         ]
-        with tempfile.TemporaryDirectory() as tmp:
-            result = Path(tmp) / "threads.json"
-            result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": checks}))
-            _, writes = self._run_cmd(["post-thread-replies", "--result", str(result)], fixture)
-            # A newer reply after the other run's answer still gets one.
-            checks[3]["seen"] = 3003
-            result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": [checks[3]]}))
-            _, writes_newer = self._run_cmd(["post-thread-replies", "--result", str(result)], fixture)
-        self.assertEqual(
-            [(w["kind"], w["endpoint"].rsplit("/", 2)[-2] if w["kind"] == "reply" else w.get("threadId")) for w in writes],
-            [("reply", "1000"), ("resolve", "PRRT_1000"), ("reply", "2000"), ("reply", "4000")],
-        )
-        self.assertEqual([w["kind"] for w in writes_newer], ["reply", "resolve"])
+        base = {"original_severity": "P1", "severity": "P1", "reply": "Checked.", "verdict": "withdraw"}
+        checks = [
+            {**base, "finding_id": 1000, "seen": 1001},
+            {**base, "finding_id": 3000, "seen": 3001},
+            {**base, "finding_id": 5000, "seen": 5001},
+            {**base, "finding_id": 6000},
+            {**base, "finding_id": 7000, "seen": "7001"},
+            {**base, "finding_id": 8000, "seen": 8001},
+        ]
+
+        def run(checks, returncode):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = Path(tmp) / "threads.json"
+                result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": checks}))
+                return self._run_cmd(["post-thread-replies", "--result", str(result)], fixture, returncode=returncode)
+
+        # Checks without a valid `seen` aren't answered, and fail the step.
+        _, writes = run(checks, 1)
+        self.assertEqual([w["endpoint"].rsplit("/", 2)[-2] for w in writes], ["1000", "5000"])
+        self.assertEqual({w["kind"] for w in writes}, {"reply"})  # The gate job resolves threads.
+        # A newer reply after the other run's answer still gets one.
+        _, writes_newer = run([{**checks[1], "seen": 3003}], 0)
+        self.assertEqual([w["endpoint"].rsplit("/", 2)[-2] for w in writes_newer], ["3000"])
 
     def test_post_thread_replies_answers_in_the_thread(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1614,6 +1654,64 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
         self.assertIn("Withdrawn. It no longer blocks merging.", writes[0]["json"]["body"])
         self.assertEqual(ai_review.parse_thread_marker(writes[0]["json"]["body"])["verdict"], "withdraw")
 
+
+    @staticmethod
+    def _recheck(verdict: str, seen: int, commit: str = HEAD) -> tuple:
+        body = ai_review.format_thread_reply(
+            reviewer="claude",
+            model="claude-opus-5-5",
+            commit=commit,
+            check={"original_severity": "P1", "verdict": verdict, "severity": "P1", "reply": "ok", "seen": seen},
+        )
+        return (APP, "Bot", "NONE", body)
+
+    def test_thread_resolution_follows_the_latest_recheck(self):
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
+        reply = ("joshsny", "User", "MEMBER", "Not reachable.")
+        later = ("joshsny", "User", "MEMBER", "Actually, it is.")
+        drive_by = ("someone", "User", "NONE", "+1")
+        cases = {
+            "withdrawn, open": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)]), "resolve"),
+            "withdrawn, already resolved": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], resolved=True), None),
+            "withdrawn, newer reply waits for its re-check": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), later]), None),
+            "withdrawn, posted after a newer reply": (make_thread(p1, replies=[reply, later, self._recheck("withdraw", 1001)]), None),
+            "withdrawn, then anyone posts": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), drive_by]), None),
+            "kept": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)]), None),
+            "kept after the app resolved it": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001), later, self._recheck("keep", 1003)], resolved=True), "unresolve"),
+            "kept, resolved by the app's login": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)], resolved=True, resolved_by=APP_BOT), "unresolve"),
+            "kept, resolved by a person": (make_thread(p1, replies=[reply, self._recheck("keep", 1001)], resolved=True, resolved_by="joshsny"), None),
+            # A stale re-check posted last doesn't override the one that answered the newest reply.
+            "newest reply's re-check wins": (make_thread(p1, replies=[reply, later, self._recheck("withdraw", 1002), self._recheck("keep", 1001, MID)]), "resolve"),
+            "marker from a person": (make_thread(p1, replies=[reply, ("joshsny", "User", "MEMBER", self._recheck("withdraw", 1001)[3])]), None),
+            "no re-check": (make_thread(p1, replies=[reply]), None),
+            "not an app finding": (make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], first_author="joshsny", first_type="User"), None),
+        }
+        truncated = make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)])
+        truncated["comments"]["totalCount"] = 60
+        cases["more posts than fetched"] = (truncated, None)
+        for name, (thread, action) in cases.items():
+            with self.subTest(name):
+                changes = ai_review.thread_resolution_changes(threads=[thread], app_login=APP_BOT)
+                self.assertEqual([c["action"] for c in changes], [action] if action else [])
+                if action:
+                    self.assertEqual((changes[0]["thread_id"], changes[0]["finding_id"]), ("PRRT_1000", 1000))
+
+    def test_sync_threads_resolves_and_reopens_and_retries_failures(self):
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
+        reply = ("joshsny", "User", "MEMBER", "Not reachable.")
+        threads = [
+            make_thread(p1, replies=[reply, self._recheck("withdraw", 1001)], first_id=1000),
+            make_thread(p1, replies=[reply, self._recheck("keep", 2001)], first_id=2000, resolved=True),
+            make_thread(p1, replies=[reply, self._recheck("withdraw", 3001)], first_id=3000),
+        ]
+        _, writes = self._run_cmd(["sync-threads"], self._base_fixture(threads=threads))
+        self.assertEqual(
+            [(w["kind"], w["threadId"]) for w in writes],
+            [("resolve", "PRRT_1000"), ("unresolve", "PRRT_2000"), ("resolve", "PRRT_3000")],
+        )
+        # One failure doesn't stop the rest; the step fails and the next gate run tries again.
+        _, writes_failed = self._run_cmd(["sync-threads"], self._base_fixture(threads=threads, fail_thread_ids=["PRRT_1000"]), returncode=1)
+        self.assertEqual([w["threadId"] for w in writes_failed], ["PRRT_2000", "PRRT_3000"])
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, pathlib, sys

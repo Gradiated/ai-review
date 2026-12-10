@@ -28,8 +28,6 @@ REVIEW_MARKER_PREFIX = "<!-- gradiated-ai-review:v1 "
 REVIEW_MARKER_RE = re.compile(r"<!-- gradiated-ai-review:v1 (\{.*?\}) -->")
 GATE_STATE_PREFIX = "<!-- gradiated-review-state:"
 BLOCKING_BADGE_RE = re.compile(r"!\[P[01] Badge\]")
-BADGE_SEVERITY_RE = re.compile(r"!\[(P[01]) Badge\]")
-BADGE_TITLE_RE = re.compile(r"</sub></sub>\s*(?:\[(?:Claude|Codex)\]\s*)?([^\*\n]+)")
 
 BADGES = {
     "P0": "![P0 Badge](https://img.shields.io/badge/P0-red?style=flat)",
@@ -594,10 +592,8 @@ def select_incremental_bases(
         commits_newest_first=commits_newest_first,
         head_sha=head_sha,
         app_login=app_login,
-        app_slug=app_login.removesuffix("[bot]"),
         reviews=reviews,
         inline_comments=inline_comments,
-        threads={"totalCount": 0, "nodes": []},
         job_results={},
     )
     bases: dict[str, str] = {}
@@ -1187,10 +1183,8 @@ def evaluate_pr_state(
     commits_newest_first: list[str],
     head_sha: str,
     app_login: str,
-    app_slug: str,
     reviews: list[dict[str, Any]],
     inline_comments: list[dict[str, Any]],
-    threads: dict[str, Any],
     job_results: dict[str, str],
 ) -> dict[str, Any]:
     """Pure gate evaluation over GitHub API data for both Claude and Codex."""
@@ -1265,31 +1259,6 @@ def evaluate_pr_state(
         failed_on_head[r] = job_failed or marker_failed
 
     items: list[str] = []
-    for node in threads.get("nodes") or []:
-        if node.get("isResolved"):
-            continue
-        comments_nodes = ((node.get("comments") or {}).get("nodes")) or []
-        if not comments_nodes:
-            continue
-        first = comments_nodes[0]
-        author_login = (first.get("author") or {}).get("login") or "ghost"
-        body = first.get("body") or ""
-        url = first.get("url") or ""
-        path = node.get("path") or ""
-        if author_login in (app_slug, app_login, "chatgpt-codex-connector") and BLOCKING_BADGE_RE.search(body):
-            sev = BADGE_SEVERITY_RE.search(body)
-            sev_label = sev.group(1) if sev else "P1"
-            title_m = BADGE_TITLE_RE.search(body)
-            raw_title = title_m.group(1).strip() if title_m else "finding"
-            title = re.sub(r"<!--.*?-->", "", " ".join(raw_title.split())).strip() or "finding"
-            who = "Claude" if "[Claude]" in body else ("Codex" if "[Codex]" in body or author_login == "chatgpt-codex-connector" else "AI")
-            items.append(f"- Open {who} {sev_label}: [{title}]({url})")
-        else:
-            items.append(f"- Unresolved thread by @{author_login} on `{path}`: {url}")
-
-    total_threads = int(threads.get("totalCount") or 0)
-    if total_threads > 100:
-        items.append(f"- {total_threads} review threads: too many to check automatically.")
 
     for r in REVIEWERS:
         label = REVIEWER_LABELS[r]
@@ -1353,7 +1322,6 @@ def evaluate_pr_state(
         "failed_on_head": failed_on_head,
         "both_passed": both_passed,
         "items": items,
-        "total_threads": total_threads,
         "status_state": status_state,
         "status_description": status_desc[:140],
         "approval_id": approval_id,
@@ -1410,38 +1378,12 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
         for c in comments_raw
     ]
 
-    owner, name = repo.split("/", 1)
-    graphql_resp = gh_api(
-        "graphql",
-        token=token,
-        graphql_vars={
-            "owner": owner,
-            "name": name,
-            "pr": int(pr),
-            "query": """
-                query($owner: String!, $name: String!, $pr: Int!) {
-                  repository(owner: $owner, name: $name) {
-                    pullRequest(number: $pr) {
-                      reviewThreads(first: 100) {
-                        totalCount
-                        nodes { isResolved path comments(first: 1) { nodes { author { login } body url } } }
-                      }
-                    }
-                  }
-                }
-            """,
-        },
-    )
-    threads = graphql_resp["data"]["repository"]["pullRequest"]["reviewThreads"]
-
     state = evaluate_pr_state(
         commits_newest_first=commits_newest_first,
         head_sha=head_sha,
         app_login=app_login,
-        app_slug=app_slug,
         reviews=reviews,
         inline_comments=inline_comments,
-        threads=threads,
         job_results=job_results,
     )
 
@@ -1482,7 +1424,7 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
                 "",
                 joined,
                 "",
-                "I re-run reviews on pushes and re-check every 15 minutes once threads are resolved. Comment `@gradiated-review` to re-check now (or `/review --force` to re-run both reviewers).",
+                "I re-run reviews on pushes. Comment `@gradiated-review` to re-check now (or `/review --force` to re-run both reviewers).",
                 "",
                 f"Rule: `.github/workflows/ai-review-gate.yml`. Run: {run_url}",
                 marker,
@@ -1516,7 +1458,6 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
             "**Approved.** Both AI reviews passed:",
             "",
             *based,
-            f"- No unresolved review threads ({state['total_threads']} in total).",
             "",
             f"Rule: `.github/workflows/ai-review-gate.yml`. Run: {run_url}",
         ]

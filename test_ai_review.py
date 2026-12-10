@@ -668,20 +668,41 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(writes[0]["state"], "pending")
         self.assertEqual(writes[1]["event"], "COMMENT")
 
-    def test_unresolved_thread_blocks_approval_but_keeps_status_green_for_sweep(self):
+    def test_p2_p3_and_unresolved_comments_do_not_block_approval(self):
+        p2_badge = ai_review.BADGES["P2"]
+        p3_badge = ai_review.BADGES["P3"]
         _, writes = self._run_cmd(
             ["evaluate-gate"],
             self._base_fixture(
                 reviews=[
-                    make_marker_review(review_id=1, reviewer="claude", commit=HEAD, finding_count=1),
-                    make_marker_review(review_id=2, reviewer="codex", commit=HEAD, model="gpt-6.2-sol"),
+                    make_marker_review(review_id=1, reviewer="claude", commit=HEAD, blocking_count=0, finding_count=1),
+                    make_marker_review(review_id=2, reviewer="codex", commit=HEAD, blocking_count=0, finding_count=1, model="gpt-6.2-sol"),
                 ],
-                threads=[(APP, "x.py", "Minor P3 nit", False)],
+                comments=[
+                    {
+                        "pull_request_review_id": 1,
+                        "user": {"login": APP_BOT},
+                        "in_reply_to_id": None,
+                        "original_commit_id": HEAD,
+                        "body": f"**<sub><sub>{p2_badge}</sub></sub> [Claude] Medium suggestion**",
+                    },
+                    {
+                        "pull_request_review_id": 2,
+                        "user": {"login": APP_BOT},
+                        "in_reply_to_id": None,
+                        "original_commit_id": HEAD,
+                        "body": f"**<sub><sub>{p3_badge}</sub></sub> [Codex] Minor nit**",
+                    },
+                ],
+                threads=[
+                    (APP, "x.py", f"**<sub><sub>{p2_badge}</sub></sub> [Claude] Medium suggestion**", False),
+                    (APP, "y.py", f"**<sub><sub>{p3_badge}</sub></sub> [Codex] Minor nit**", False),
+                    ("joshsny", "z.py", "Unresolved human comment", False),
+                ],
             ),
         )
         self.assertEqual(writes[0]["state"], "success")
-        self.assertEqual(writes[1]["event"], "COMMENT")
-        self.assertIn("Unresolved thread", writes[1]["body"])
+        self.assertEqual(writes[1]["event"], "APPROVE")
 
     def test_failed_reviewer_job_dismisses_stale_approval(self):
         _, writes = self._run_cmd(
@@ -705,9 +726,7 @@ class WorkflowIntegrationTests(unittest.TestCase):
         fixture = self._base_fixture(
             reviews=[
                 make_marker_review(review_id=1, reviewer="claude", commit=HEAD),
-                make_marker_review(review_id=2, reviewer="codex", commit=HEAD, model="gpt-6.2-sol"),
             ],
-            threads=[("joshsny", "x.py", "Please check", False)],
         )
         _, first_writes = self._run_cmd(["evaluate-gate"], fixture)
         gate_body = [w for w in first_writes if w["kind"] == "review"][-1]["body"]
@@ -716,7 +735,7 @@ class WorkflowIntegrationTests(unittest.TestCase):
         fixture["reviews"].append(
             {"id": 3, "user": {"login": APP_BOT}, "state": "COMMENTED", "commit_id": HEAD, "body": gate_body}
         )
-        fixture["reviews"].append(make_marker_review(review_id=4, reviewer="codex", commit=HEAD, model="gpt-6.2-sol"))
+        fixture["reviews"].append(make_marker_review(review_id=4, reviewer="claude", commit=HEAD))
         _, second_writes = self._run_cmd(["evaluate-gate"], fixture)
         self.assertEqual([w for w in second_writes if w["kind"] == "review"], [])
 

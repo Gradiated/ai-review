@@ -14,11 +14,13 @@
 #   findings and inline comments as `gradiated-review[bot]` immediately upon
 #   finishing without waiting for the other.
 # - `gate`: waits for both reviewers, updates `AI review passed`, and approves
-#   only when both Claude and Codex passed with no blocking P0/P1 findings,
-#   every earlier P0/P1 was followed by a clean review of a newer commit from
-#   that reviewer, neither failed on `head`, and all review threads are resolved.
-# - `sweep`: on `schedule`, dispatches `mode=gate-only` for PRs whose threads
-#   are now resolved and `mode=review` for open Dependabot PRs.
+#   when both Claude and Codex passed with no blocking P0/P1 findings (P2/P3
+#   findings and unresolved review threads do not block approval), every
+#   earlier P0/P1 was followed by a clean review of a newer commit from that
+#   reviewer, and neither failed on `head`.
+# - `sweep`: on `schedule`, dispatches `mode=gate-only` for PRs with
+#   `AI review passed` that are not yet approved, and `mode=review` for open
+#   Dependabot or missed same-repo PRs.
 name: Gradiated AI Review
 
 on:
@@ -63,8 +65,8 @@ on:
 permissions: {}
 
 jobs:
-  # Re-evaluates PRs that may have become approvable after resolving review threads,
-  # and dispatches initial reviews for open Dependabot PRs.
+  # Re-evaluates PRs that passed AI review without an approval yet,
+  # and dispatches initial reviews for open Dependabot or missed same-repo PRs.
   sweep:
     name: AI review approval sweep
     if: github.event_name == 'schedule'
@@ -93,7 +95,6 @@ jobs:
                     updatedAt
                     author { login }
                     headRepository { nameWithOwner }
-                    reviewThreads(first: 100) { totalCount nodes { isResolved } }
                     latestOpinionatedReviews(first: 100) { nodes { author { login } state } }
                     commits(last: 1) { nodes { commit { status { context(name: "AI review passed") { state } } } } }
                   }
@@ -102,7 +103,6 @@ jobs:
             }' > prs.json
           jq -r '.data.repository.pullRequests.nodes[]
             | select(.commits.nodes[0].commit.status.context.state == "SUCCESS")
-            | select(.reviewThreads.totalCount <= 100 and all(.reviewThreads.nodes[]; .isResolved))
             | select(any(.latestOpinionatedReviews.nodes[];
                 .author.login == "gradiated-review" and .state == "APPROVED") | not)
             | .number' prs.json > gate_prs.txt

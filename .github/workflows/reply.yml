@@ -1,0 +1,62 @@
+# Reusable reply trigger for the Gradiated AI review gate.
+#
+# Call from a repository's `.github/workflows/ai-review-reply.yml` on
+# `pull_request_review_comment`, using the same commit SHA as review.yml.
+#
+# That event runs from the PR's merge ref, so this workflow takes no secrets and
+# no environment, and can only dispatch: when someone replies on a Claude or
+# Codex finding, it dispatches the caller's gate workflow on main with
+# `mode=review`. There, the reviewer that raised each replied-to finding
+# re-checks it and answers in its thread. Each dispatched run handles every
+# finding with an unanswered reply, so a dispatch that waits in the PR's
+# concurrency group and gets replaced by a newer one loses nothing.
+name: Gradiated AI Review reply
+
+on:
+  workflow_call:
+    inputs:
+      caller_workflow:
+        description: Filename of the gate workflow in .github/workflows/ to dispatch
+        required: false
+        type: string
+        default: "ai-review-gate.yml"
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Re-check after a reply
+    if: >-
+      github.event_name == 'pull_request_review_comment' &&
+      github.event.comment.in_reply_to_id &&
+      github.event.comment.user.type == 'User' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.repository.private ||
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+      PR: ${{ github.event.pull_request.number }}
+      PARENT_ID: ${{ github.event.comment.in_reply_to_id }}
+    steps:
+      - name: Dispatch a re-check when the reply is on an AI finding
+        run: |
+          set -euo pipefail
+          [[ "$PARENT_ID" =~ ^[0-9]+$ ]]
+          [[ "$CALLER_WORKFLOW" =~ ^[A-Za-z0-9_.-]+\.ya?ml$ ]]
+          is_finding=$(gh api "repos/${REPO}/pulls/comments/${PARENT_ID}" --jq '
+            .user.login == "gradiated-review[bot]" and .user.type == "Bot" and
+            (.body | test("^\\*\\*<sub><sub>!\\[P[0-3] Badge\\]"))')
+          if [ "$is_finding" != "true" ]; then
+            echo "Reply is not on an AI finding; nothing to do."
+            exit 0
+          fi
+          echo "Dispatching a re-check for PR #$PR after a reply on an AI finding"
+          gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$PR" -f mode=review < /dev/null

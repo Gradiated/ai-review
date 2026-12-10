@@ -25,11 +25,10 @@
 # - `sweep`: on `schedule`, dispatches `mode=gate-only` for PRs with
 #   `AI review passed` that are not yet approved, and `mode=review` for open
 #   Dependabot or missed same-repo PRs.
-# - `reply-trigger`: on `pull_request_review_comment`, when someone replies on an
-#   AI finding, dispatches `mode=review` (review jobs only run on main's
-#   environment, so a reply can't run them directly). prepare then has the
-#   reviewer that raised the finding re-check just that thread and answer in it;
-#   a withdrawn or downgraded P0/P1 stops blocking.
+# - Replies on AI findings arrive as `mode=review` dispatches from reply.yml.
+#   prepare then has the reviewer that raised each replied-to finding re-check
+#   just that thread and answer in it; a withdrawn or downgraded P0/P1 stops
+#   blocking.
 name: Gradiated AI Review
 
 on:
@@ -136,44 +135,6 @@ jobs:
             echo "Dispatching AI review for PR #$pr"
             gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$pr" -f mode=review < /dev/null
           done < review_prs.txt
-
-  # A reply on an AI finding (any severity) asks the reviewer that raised it to re-check
-  # just that finding. Runs without the review environment or secrets; prepare decides what runs.
-  reply-trigger:
-    name: Re-review after a reply
-    if: >-
-      github.event_name == 'pull_request_review_comment' &&
-      github.event.comment.in_reply_to_id &&
-      github.event.comment.user.type == 'User' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.repository.private ||
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
-      PR: ${{ github.event.pull_request.number }}
-      PARENT_ID: ${{ github.event.comment.in_reply_to_id }}
-    steps:
-      - name: Dispatch a re-check when the reply is on an AI finding
-        run: |
-          set -euo pipefail
-          [[ "$PARENT_ID" =~ ^[0-9]+$ ]]
-          is_finding=$(gh api "repos/${REPO}/pulls/comments/${PARENT_ID}" --jq '
-            .user.login == "gradiated-review[bot]" and .user.type == "Bot" and
-            (.body | test("^\\*\\*<sub><sub>!\\[P[0-3] Badge\\]"))')
-          if [ "$is_finding" != "true" ]; then
-            echo "Reply is not on an AI finding; nothing to do."
-            exit 0
-          fi
-          echo "Dispatching a re-check for PR #$PR after a reply on an AI finding"
-          gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$PR" -f mode=review < /dev/null
 
   prepare:
     name: Prepare AI review

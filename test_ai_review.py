@@ -146,7 +146,7 @@ elif "/pulls/" in endpoint:
             "sha": fixture["head"],
             "repo": {"full_name": fixture.get("head_repo", "Gradiated/gradiated")},
         },
-        "base": {"ref": fixture["base"], "sha": fixture.get("base_sha", "b" * 40), "repo": {"private": fixture.get("private", False)}},
+        "base": {"ref": fixture["base"], "sha": fixture.get("base_sha", "b" * 40), "repo": {"private": fixture.get("private", False) or fixture.get("visibility") == "internal", "visibility": fixture.get("visibility") or ("private" if fixture.get("private") else "public")}},
         "user": {"login": fixture["author"]},
         "author_association": fixture.get("author_association", "MEMBER"),
         "body": fixture.get("body", ""),
@@ -299,6 +299,49 @@ class ParserTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ai_review.ReviewParseError):
                     ai_review.parse_codex_output(bad)
+
+    def test_parse_codex_json_review_output(self):
+        raw = json.dumps(
+            {
+                "findings": [
+                    {
+                        "title": "[P2] Verify that the third replica can schedule",
+                        "body": "Step 1 can strand the replica.",
+                        "confidence_score": 0.94,
+                        "priority": 2,
+                        "code_location": {
+                            "absolute_file_path": "/work/repo/k8s/hosts.yaml",
+                            "line_range": {"start": 124, "end": 126},
+                        },
+                    },
+                    {"title": "Drops writes on retry", "body": "x", "priority": 1, "code_location": {}},
+                ],
+                "overall_correctness": "patch is incorrect",
+                "overall_explanation": "The migration can interrupt serving.",
+            },
+            indent=2,
+        )
+        parsed = ai_review.parse_codex_output(raw, repo_root="/work/repo")
+        self.assertEqual(parsed["summary"], "The migration can interrupt serving.")
+        f0, f1 = parsed["findings"]
+        self.assertEqual(
+            (f0["severity"], f0["title"], f0["file"], f0["start_line"], f0["line"]),
+            ("P2", "Verify that the third replica can schedule", "k8s/hosts.yaml", 124, 126),
+        )
+        self.assertEqual((f1["severity"], f1["file"], f1["line"]), ("P1", "", 0))
+
+        clean = json.dumps({"findings": [], "overall_correctness": "patch is correct", "overall_explanation": "Looks fine."})
+        self.assertEqual(ai_review.parse_codex_output(f"Review done.\n{clean}"), {"summary": "Looks fine.", "findings": []})
+        for bad in (
+            {"findings": [], "overall_correctness": "patch is incorrect"},
+            {"findings": [{"title": "No severity", "body": "x"}], "overall_correctness": "patch is incorrect"},
+            {"findings": ["not an object"], "overall_explanation": "x"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ai_review.ReviewParseError):
+                    ai_review.parse_codex_output(json.dumps(bad))
+        # Other JSON (no review keys) still goes through the prose parser.
+        self.assertEqual(ai_review.parse_codex_output('Patch is correct. Config: {"findings": []}')["findings"], [])
 
     def test_review_marker_rejects_gate_comments_and_embedded_markers(self):
         valid = ai_review.make_review_marker(
@@ -1329,9 +1372,11 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
         [check] = json.loads(out["claude_threads"])
         self.assertEqual((check["posts"][0]["author"], check["posts"][0]["role"]), ("teammate", "collaborator"))
 
-        # The same reply in a public repository is ignored.
-        out_public, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch"})
-        self.assertEqual(out_public["claude_threads"], "")
+        # The same reply in a public or internal repository is ignored.
+        for visibility in ("public", "internal"):
+            with self.subTest(visibility=visibility):
+                out_other, _ = self._run_cmd(["prepare"], {**fixture, "visibility": visibility}, {"EVENT": "workflow_dispatch"})
+                self.assertEqual(out_other["claude_threads"], "")
 
     def test_gate_only_mode_does_not_re_check_threads(self):
         fixture = self._blocked_on_head_fixture([("joshsny", "User", "MEMBER", "Accepted risk.")])
@@ -1495,6 +1540,76 @@ stdin = sys.stdin.read() if "-" in args else None
 pathlib.Path(args[args.index("-o") + 1]).write_text("Patch is correct. No issues found.")
 log.write_text(json.dumps({"args": args, "stdin": stdin}))
 '''
+
+
+class IncrementalBaseTests(unittest.TestCase):
+    def _run(self, *, merge_main: bool) -> tuple[list[str], dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.test"]
+
+            def run_git(*args: str) -> str:
+                return subprocess.run([*git, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            (repo / "app.py").write_text("x = 1\n")
+            run_git("add", ".")
+            run_git("commit", "-qm", "base")
+            run_git("checkout", "-qb", "feature")
+            (repo / "app.py").write_text("x = 2\n")
+            run_git("commit", "-qam", "pr change")
+            last_pass = run_git("rev-parse", "HEAD")
+            run_git("checkout", "-q", "main")
+            (repo / "other.py").write_text("y = 1\n")
+            run_git("add", ".")
+            run_git("commit", "-qm", "someone else's change on main")
+            base = run_git("rev-parse", "HEAD")
+            run_git("checkout", "-q", "feature")
+            if merge_main:
+                run_git("merge", "-q", "--no-edit", "main")
+            (repo / "app.py").write_text("x = 3\n")
+            run_git("commit", "-qam", "pr change 2")
+            head = run_git("rev-parse", "HEAD")
+
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            log = tmp_path / "codex-log.json"
+            (bin_dir / "codex").write_text(FAKE_CODEX.replace("__LOG__", repr(str(log))))
+            (bin_dir / "codex").chmod(0o755)
+            output = tmp_path / "result.json"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "ai_review.py"), "run-reviewer",
+                    "--reviewer", "codex", "--checkout", str(repo),
+                    "--base-sha", base, "--head-sha", head, "--review-base", last_pass,
+                    "--title", "t", "--output", str(output), "--diff-lines", str(tmp_path / "diff.json"),
+                ],
+                env=dict(
+                    os.environ,
+                    PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                    INTERNAL_AI_GATEWAY_API_KEY="k",
+                    INTERNAL_AI_GATEWAY_BASE_URL="http://gateway.test",
+                    AI_REVIEW_CONTEXT="",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(output.read_text())
+            return json.loads(log.read_text())["args"], {**result, "last_pass": last_pass, "base": base}
+
+    def test_incremental_from_last_pass_when_branch_did_not_merge_main(self):
+        args, result = self._run(merge_main=False)
+        self.assertTrue(result["incremental"])
+        self.assertIn(f"--base={result['last_pass']}", args)
+
+    def test_full_diff_after_branch_merged_main(self):
+        args, result = self._run(merge_main=True)
+        self.assertFalse(result["incremental"])
+        self.assertEqual(result["review_base"], result["base"])
+        self.assertIn(f"--base={result['base']}", args)
 
 
 class ReviewContextRunReviewerTests(unittest.TestCase):

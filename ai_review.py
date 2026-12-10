@@ -306,11 +306,70 @@ def parse_claude_output(raw_stdout: str, repo_root: str = "") -> dict[str, Any]:
     return {"summary": summary, "findings": findings}
 
 
+CODEX_JSON_TITLE_SEVERITY_RE = re.compile(r"^\s*\[(P[0-3])\]\s*")
+
+
+def _parse_codex_json(text: str, repo_root: str) -> dict[str, Any] | None:
+    """Parse Codex's structured review output ({"findings": [...], "overall_correctness": ...}).
+
+    Codex sometimes returns this instead of its prose format. Returns None when the
+    text is not that JSON, so the prose parser handles it.
+    """
+    data = _extract_json_object(text, required_key="findings")
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        return None
+    if "overall_correctness" not in data and "overall_explanation" not in data:
+        return None
+    findings: list[dict[str, Any]] = []
+    for raw in data["findings"]:
+        if not isinstance(raw, dict):
+            raise ReviewParseError("Codex JSON review has a finding that is not an object.")
+        title = str(raw.get("title") or "").strip()
+        match = CODEX_JSON_TITLE_SEVERITY_RE.match(title)
+        priority = raw.get("priority")
+        if match:
+            severity = match.group(1)
+            title = title[match.end() :].strip()
+        elif isinstance(priority, int) and not isinstance(priority, bool) and 0 <= priority <= 3:
+            severity = f"P{priority}"
+        else:
+            # Unknown severity: fail the review rather than guess and maybe pass a blocker.
+            raise ReviewParseError(f"Codex JSON finding has no P0-P3 severity: {title[:120]!r}")
+        location = raw.get("code_location") if isinstance(raw.get("code_location"), dict) else {}
+        line_range = location.get("line_range") if isinstance(location.get("line_range"), dict) else {}
+        start, end = line_range.get("start"), line_range.get("end")
+        start_line = start if isinstance(start, int) and start > 0 else 0
+        end_line = end if isinstance(end, int) and end > 0 else start_line
+        body = str(raw.get("body") or "").strip()
+        findings.append(
+            {
+                "severity": severity,
+                "raw_severity": severity,
+                "title": title or _first_sentence(body),
+                "file": normalize_path(str(location.get("absolute_file_path") or ""), repo_root=repo_root),
+                "start_line": min(start_line, end_line) if start_line else end_line,
+                "line": max(start_line, end_line),
+                "body": body or title,
+            }
+        )
+    correctness = str(data.get("overall_correctness") or "").strip().lower()
+    if not findings and correctness == "patch is incorrect":
+        raise ReviewParseError("Codex said the patch is incorrect but reported no findings.")
+    summary = str(data.get("overall_explanation") or "").strip()
+    if not summary:
+        blocking = sum(1 for f in findings if f["severity"] in BLOCKING_SEVERITIES)
+        summary = f"Found {len(findings)} issue(s) ({blocking} blocking)." if findings else "Patch is correct."
+    return {"summary": summary, "findings": findings}
+
+
 def parse_codex_output(raw_text: str, repo_root: str = "") -> dict[str, Any]:
     """Parse `codex exec review` final message text into structured findings."""
     text = raw_text.strip()
     if not text:
         raise ReviewParseError("Codex produced empty review output.")
+    structured = _parse_codex_json(text, repo_root)
+    if structured is not None:
+        return structured
 
     lines = text.splitlines()
     findings: list[dict[str, Any]] = []
@@ -1161,7 +1220,8 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
     return "\n".join(lines)
 
 
-def _extract_json_object(text: str) -> dict[str, Any] | None:
+def _extract_json_object(text: str, required_key: str = "verdict") -> dict[str, Any] | None:
+    """Return the JSON object in `text`, or the last embedded one that has `required_key`."""
     stripped = (text or "").strip()
     try:
         parsed = json.loads(stripped)
@@ -1181,7 +1241,7 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             idx = pos + 1
             continue
-        if isinstance(parsed, dict) and "verdict" in parsed:
+        if isinstance(parsed, dict) and required_key in parsed:
             found = parsed
         idx = end
     return found
@@ -1346,7 +1406,9 @@ def collect_review_context(
 
 
 def _repo_private(pr_data: dict[str, Any]) -> bool:
-    return bool((((pr_data.get("base") or {}).get("repo")) or {}).get("private"))
+    # Internal repositories also report private=true, but every enterprise member can comment there.
+    repo = ((pr_data.get("base") or {}).get("repo")) or {}
+    return repo.get("visibility", "private" if repo.get("private") else "public") == "private"
 
 
 def set_commit_status(
@@ -2012,19 +2074,31 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
     diff_hunks = parse_diff_right_lines(pr_diff_proc.stdout)
     diff_lines_path.write_text(json.dumps(diff_hunks), encoding="utf-8")
 
-    # Use incremental range (review_base..head_sha) only when review_base is a verified ancestor of head_sha.
+    # Use incremental range (review_base..head_sha) only when review_base is a verified ancestor of
+    # head_sha and the branch hasn't merged in base-branch commits since. Otherwise that range would
+    # include everything the merge brought in, so review the full PR diff instead.
     incremental = False
     effective_base = base_sha
     claude_range = f"{base_sha}...{head_sha}"
-    if (
+
+    def _git(*git_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(checkout), *git_args], capture_output=True, text=True, check=False)
+
+    usable_base = (
         re.fullmatch(r"[0-9a-f]{40}", requested_review_base)
         and requested_review_base != head_sha
-        and subprocess.run(
-            ["git", "-C", str(checkout), "merge-base", "--is-ancestor", requested_review_base, head_sha],
-            check=False,
-        ).returncode
-        == 0
-    ):
+        and _git("merge-base", "--is-ancestor", requested_review_base, head_sha).returncode == 0
+    )
+    if usable_base:
+        fork_then = _git("merge-base", base_sha, requested_review_base).stdout.strip()
+        fork_now = _git("merge-base", base_sha, head_sha).stdout.strip()
+        if not fork_then or fork_then != fork_now:
+            print(
+                f"Branch merged in base commits since {requested_review_base[:7]}; reviewing the full PR diff.",
+                file=sys.stderr,
+            )
+            usable_base = False
+    if usable_base:
         incremental = True
         effective_base = requested_review_base
         claude_range = f"{requested_review_base}..{head_sha}"

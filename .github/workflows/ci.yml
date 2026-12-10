@@ -49,3 +49,10 @@ jobs:
       mode: "review"
       force: false
     secrets: inherit
+
+  # Same for reply.yml, with only the permissions callers grant it (its job skips here).
+  reply-schema-check:
+    uses: ./.github/workflows/reply.yml
+    permissions:
+      actions: write
+      pull-requests: read

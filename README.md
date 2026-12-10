@@ -16,8 +16,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
-  pull_request_review_comment:
-    types: [created]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
@@ -40,14 +38,11 @@ on:
 permissions: {}
 
 concurrency:
-  # Comments and replies get a group of their own, so they never wait behind or
-  # cancel a review, and replies on different PRs never cancel each other.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
-        (github.event_name == 'pull_request_review_comment' && format('ai-review-reply-{0}', github.event.comment.id) ||
-          format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr)))
+        format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
 
@@ -67,9 +62,35 @@ jobs:
     secrets: inherit
 ```
 
+### Replies on findings (all repositories)
+
+Add `.github/workflows/ai-review-reply.yml`, pinned to the same SHA, so a reply on a finding gets it re-checked:
+
+```yaml
+# Replies on AI review findings. This event runs from the PR's merge ref, so this
+# workflow gets no secrets and can only dispatch ai-review-gate.yml on main.
+name: AI review reply
+
+on:
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  ai-review-reply:
+    if: github.event.comment.in_reply_to_id && github.event.comment.user.type == 'User'
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.1
+    permissions:
+      actions: write
+      pull-requests: read
+```
+
+It is separate from `ai-review-gate.yml` so the gate, which gets the review secrets, only ever runs from main.
+
 ### Public repositories (`workflow_run` + `ai-review-trigger.yml`)
 
-GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs. Also add `pull_request_review_comment: types: [created]` to `ai-review-gate.yml`'s triggers so replies on findings get re-checked, and give it its own concurrency group per comment, as in the private template (`format('ai-review-reply-{0}', github.event.comment.id)`). Otherwise reply events fall into one group shared by every PR, and replies on different PRs can cancel each other.
+GitHub blocks `pull_request_target` on public repositories by default. For public repositories, add a tiny unprivileged `.github/workflows/ai-review-trigger.yml` (`on: pull_request`) and trigger `ai-review-gate.yml` via `on: workflow_run` (checking `conclusion == 'success'`, `event == 'pull_request'`, `head_repository.full_name == github.repository`, `actor.login != 'dependabot[bot]'`, `pull_requests[0] != null`, and `pull_requests[0].base.ref == 'main'` in both `concurrency` and `jobs.ai-review.if`). The 15-minute `sweep` also catches any same-repo PR that missed its trigger (e.g., cleared merge conflicts) as well as Dependabot PRs.
 
 ## Repository prerequisites
 

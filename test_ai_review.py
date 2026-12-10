@@ -834,17 +834,25 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("chmod -R a-w pr-checkout", workflow)
         self.assertIn("job.workflow_sha", workflow)
         self.assertNotIn("Bash(git branch*)", runner)
-        # The reply trigger runs without the review environment or secrets and only dispatches.
+        # Replies go through reply.yml, which takes no secrets or environment and only dispatches.
         import yaml  # noqa: PLC0415 - CI installs PyYAML for workflow validation.
 
         jobs = yaml.safe_load(workflow)["jobs"]
-        reply = jobs["reply-trigger"]
-        self.assertNotIn("environment", reply)
-        self.assertEqual(reply["permissions"], {"actions": "write", "pull-requests": "read"})
-        self.assertIn("github.event_name == 'pull_request_review_comment'", reply["if"])
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", reply["if"])
-        self.assertNotIn("secrets.", json.dumps(reply))
+        self.assertNotIn("reply-trigger", jobs)
         self.assertNotIn("pull_request_review_comment", jobs["prepare"]["if"])
+        reply_text = (ROOT / ".github/workflows/reply.yml").read_text()
+        reply_wf = yaml.safe_load(reply_text)
+        self.assertEqual(reply_wf["permissions"], {})
+        self.assertEqual(set(reply_wf[True]), {"workflow_call"})  # PyYAML reads `on:` as True.
+        self.assertNotIn("secrets", reply_wf[True]["workflow_call"])
+        [dispatch] = reply_wf["jobs"].values()
+        self.assertNotIn("environment", dispatch)
+        self.assertEqual(dispatch["permissions"], {"actions": "write", "pull-requests": "read"})
+        self.assertIn("github.event_name == 'pull_request_review_comment'", dispatch["if"])
+        self.assertIn("github.event.comment.user.type == 'User'", dispatch["if"])
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", dispatch["if"])
+        self.assertNotIn("secrets.", reply_text)
+        self.assertIn("--ref main -f pr=\"$PR\" -f mode=review", reply_text)
         # Ensure LLM execution steps do not receive GitHub App private key or GH_TOKEN.
         for step_name in (
             "- name: Run Claude /code-review",

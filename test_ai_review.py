@@ -76,7 +76,8 @@ if endpoint.startswith("repos/") and "/statuses/" in endpoint:
     record("status")
     print("{}")
 elif endpoint.startswith("repos/") and "/collaborators/" in endpoint:
-    print(json.dumps({"role_name": fixture["role"]}))
+    user = endpoint.split("/collaborators/", 1)[1].split("/", 1)[0]
+    print(json.dumps({"role_name": (fixture.get("roles") or {}).get(user, fixture["role"])}))
 elif endpoint.endswith("/reactions"):
     record("reaction")
     print("{}")
@@ -907,6 +908,10 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", dispatch["if"])
         self.assertNotIn("secrets.", reply_text)
         self.assertIn("--ref main -f pr=\"$PR\" -f mode=review", reply_text)
+        # Trust comes from the repo permission outside private repos, not just author_association.
+        self.assertNotIn("author_association", dispatch["if"])
+        self.assertIn('collaborators/${REPLIER}/permission', reply_text)
+        self.assertIn("!github.event.pull_request.draft", dispatch["if"])
         # The follow-up dispatch has no secrets and runs only after a re-check reply was posted.
         follow_up = jobs["follow-up"]
         self.assertNotIn("environment", follow_up)
@@ -1394,11 +1399,17 @@ class ReviewContextPrepareTests(GhHarness, unittest.TestCase):
         [check] = json.loads(out["claude_threads"])
         self.assertEqual((check["posts"][0]["author"], check["posts"][0]["role"]), ("teammate", "collaborator"))
 
-        # The same reply in a public or internal repository is ignored.
+        # In a public or internal repository the same reply counts only with write access, which
+        # covers org members GitHub reports as CONTRIBUTOR because their membership is private.
         for visibility in ("public", "internal"):
             with self.subTest(visibility=visibility):
-                out_other, _ = self._run_cmd(["prepare"], {**fixture, "visibility": visibility}, {"EVENT": "workflow_dispatch"})
-                self.assertEqual(out_other["claude_threads"], "")
+                out_read, _ = self._run_cmd(
+                    ["prepare"], {**fixture, "visibility": visibility, "roles": {"teammate": "read"}}, {"EVENT": "workflow_dispatch"}
+                )
+                self.assertEqual(out_read["claude_threads"], "")
+                out_write, _ = self._run_cmd(["prepare"], {**fixture, "visibility": visibility}, {"EVENT": "workflow_dispatch"})
+                [check] = json.loads(out_write["claude_threads"])
+                self.assertEqual(check["posts"][0]["role"], "collaborator")
 
     def test_replies_beyond_the_cap_queue_a_follow_up_run(self):
         fixture = self._blocked_on_head_fixture([("joshsny", "User", "MEMBER", "Accepted risk.")])

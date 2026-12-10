@@ -48,7 +48,7 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.3
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.6
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
     # there before any caller pins it.
@@ -75,13 +75,14 @@ Add `.github/workflows/ai-review-reply.yml`, pinned to the same SHA, so a reply 
 # permissions below, and reply.yml only dispatches ai-review-gate.yml on main.
 #
 # reply.yml's one job requests exactly those permissions. It skips replies that
-# aren't on a Claude or Codex finding, then dispatches the gate with only `pr` and
-# `mode=review`. That run reviews head if it hasn't been reviewed. Every gate run,
-# gate-only ones included, re-checks every finding with an unanswered reply from
-# the PR author or a collaborator, so whichever run replaces another in the
-# ai-review-gate-<pr> group, no reply is lost.
-# GitHub doesn't run this event while a PR conflicts with main; those replies are
-# re-checked on the next push.
+# aren't on a Claude or Codex finding or that come from someone the gate wouldn't
+# trust, then dispatches the gate with only `pr` and `mode=review`. That run
+# reviews head if it hasn't been reviewed. Every gate run, gate-only ones
+# included, re-checks every finding with an unanswered trusted reply, so a reply
+# that one run misses is answered by the next run on that PR.
+# Replies on drafts are skipped, like pushes to drafts; the review that runs when
+# the PR is marked ready re-checks them. GitHub doesn't run this event while a PR
+# conflicts with main; those replies are re-checked on the next push.
 # See https://github.com/Gradiated/ai-review for full behavior and rules.
 name: AI review reply
 
@@ -93,16 +94,20 @@ permissions: {}
 
 jobs:
   ai-review-reply:
-    # Human replies on same-repo PRs, from collaborators (everyone who can comment
-    # on a private repo). Fork PRs get a read-only token here, so maintainers post a
-    # top-level PR comment with `@gradiated-review` on those instead.
+    # Human replies on open, non-draft, same-repo PRs into main. Fork PRs get a
+    # read-only token here, so maintainers post a top-level PR comment with
+    # `@gradiated-review` on those instead. Dependabot PRs are included because the
+    # gate's sweep reviews them. reply.yml checks who replied: everyone counts in a
+    # private repo; elsewhere owners, members, collaborators and anyone with write
+    # access do, the same rule the gate uses when it reads a thread.
     if: >-
       github.event.comment.in_reply_to_id &&
       github.event.comment.user.type == 'User' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.repository.visibility == 'private' ||
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
-    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.3
+      github.event.pull_request.state == 'open' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.6
     permissions:
       actions: write
       pull-requests: read
@@ -131,7 +136,7 @@ GitHub blocks `pull_request_target` on public repositories by default. For publi
 
 - **Immediate parallel feedback:** `claude-review` and `codex-review` run concurrently; whichever finishes first posts its review summary and inline diff comments immediately without waiting for the other.
 - **Smart incremental reviews on follow-up commits:** On each new push (`synchronize`), any reviewer that already passed an earlier ancestor commit with no unaddressed blocking (P0/P1) findings reviews **only the incremental diff since its last passing commit** (`last_pass..head`) while keeping full repo context. Reviewers with an open blocking finding, force-pushed/rebased branches, branches that merged in `main` since the last pass, or `/review --force` runs automatically fall back to the full PR diff (`base...head`) so a P0/P1 blocker can never be bypassed by an unrelated commit.
-- **Reviews read the PR discussion:** Each review gets the PR description, review threads people started, PR comments and review summaries, and, once there are any, every earlier Claude and Codex finding with its thread state (open/resolved/outdated) and replies. Human posts count only from the PR author and repository owners/members/collaborators. In a private repository that is everyone who can comment. In a public or internal one it goes by GitHub's author association, and other commenters and all bots are ignored.
+- **Reviews read the PR discussion:** Each review gets the PR description, review threads people started, PR comments and review summaries, and, once there are any, every earlier Claude and Codex finding with its thread state (open/resolved/outdated) and replies. Human posts count only from the PR author and repository owners/members/collaborators. In a private repository that is everyone who can comment. In a public or internal one it goes by GitHub's author association plus write access to the repository, since GitHub reports org members whose membership is private as outside contributors there. Other commenters and all bots are ignored.
   - **Explanations** (the input can't occur, it's handled elsewhere, it's intended) are checked against the code. A finding is dropped if the explanation holds up and re-raised, naming whose reply it disputes, if not.
   - **Decisions** (risk accepted, won't fix, deferred to a follow-up, out of scope, deliberate trade-off) are respected even though the issue is still in the code. That holds whether the decision is in a reply, a comment, a review thread or the PR description, and it covers issues never raised as findings. The one exception is a decision that clearly misunderstands the issue, e.g. accepting a "minor" risk that actually loses data. Only owners, members and collaborators can make decisions; an outside contributor's PR description can't accept a risk for the project.
   - **Re-reviews:** reviewers drop fixed findings, re-report an unfixed P0/P1 nobody has answered, and don't repeat earlier P2/P3 findings.

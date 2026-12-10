@@ -10,6 +10,10 @@
 # re-checks it and answers in its thread. Every gate run (review or gate-only)
 # handles every finding with an unanswered reply, so a dispatch that waits in the
 # PR's concurrency group and gets replaced by any newer run loses nothing.
+#
+# Trust matches the gate's: everyone in a private repository; elsewhere OWNER,
+# MEMBER and COLLABORATOR, or anyone with write access, since GitHub reports org
+# members whose membership is private as CONTRIBUTOR or NONE in public repos.
 name: Gradiated AI Review reply
 
 on:
@@ -30,10 +34,10 @@ jobs:
       github.event_name == 'pull_request_review_comment' &&
       github.event.comment.in_reply_to_id &&
       github.event.comment.user.type == 'User' &&
+      github.event.pull_request.state == 'open' &&
+      !github.event.pull_request.draft &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.repository.visibility == 'private' ||
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -45,12 +49,31 @@ jobs:
       CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
       PR: ${{ github.event.pull_request.number }}
       PARENT_ID: ${{ github.event.comment.in_reply_to_id }}
+      REPLIER: ${{ github.event.comment.user.login }}
+      ASSOCIATION: ${{ github.event.comment.author_association }}
+      VISIBILITY: ${{ github.event.repository.visibility }}
     steps:
       - name: Dispatch a re-check when the reply is on an AI finding
         run: |
           set -euo pipefail
           [[ "$PARENT_ID" =~ ^[0-9]+$ ]]
           [[ "$CALLER_WORKFLOW" =~ ^[A-Za-z0-9_.-]+\.ya?ml$ ]]
+          [[ "$REPLIER" =~ ^[A-Za-z0-9-]+$ ]]
+          if [ "$VISIBILITY" != "private" ]; then
+            case "$ASSOCIATION" in
+              OWNER|MEMBER|COLLABORATOR) ;;
+              *)
+                role=$(gh api "repos/${REPO}/collaborators/${REPLIER}/permission" --jq .role_name 2>/dev/null || true)
+                case "$role" in
+                  admin|maintain|write) ;;
+                  *)
+                    echo "$REPLIER ($ASSOCIATION, role ${role:-none}) can't make decisions here; nothing to do."
+                    exit 0
+                    ;;
+                esac
+                ;;
+            esac
+          fi
           is_finding=$(gh api "repos/${REPO}/pulls/comments/${PARENT_ID}" --jq '
             .user.login == "gradiated-review[bot]" and .user.type == "Bot" and
             (.body | test("^\\*\\*<sub><sub>!\\[P[0-3] Badge\\]"))')

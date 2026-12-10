@@ -938,22 +938,19 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
             self.assertNotIn("AI_REVIEW_APP_PRIVATE_KEY", block)
             self.assertNotIn("GH_TOKEN", block)
             self.assertNotIn("github.token", block)
-        # Tokens minted where a model ran can't write repo contents; only the gate's thread step can.
-        for job_name in ("prepare", "claude-review", "codex-review"):
-            for step in jobs[job_name]["steps"]:
+        # No app token can write repo contents, least of all ones minted where a model ran.
+        for job in jobs.values():
+            for step in job.get("steps") or []:
                 if "create-github-app-token" in str(step.get("uses")):
                     self.assertNotIn("permission-contents", step["with"])
-        gate_tokens = {s["id"]: s["with"] for s in jobs["gate"]["steps"] if "create-github-app-token" in str(s.get("uses"))}
-        self.assertNotIn("permission-contents", gate_tokens["app-token"])
-        self.assertEqual(gate_tokens["threads-token"]["permission-contents"], "write")
-        users = [s["name"] for s in jobs["gate"]["steps"] if "steps.threads-token.outputs.token" in yaml.safe_dump(s)]
-        self.assertEqual(users, ["Resolve withdrawn findings' threads"])
+        # Threads are resolved by the gate job, which runs no model.
         gate_steps = [s.get("name") for s in jobs["gate"]["steps"]]
         resolve_step = next(s for s in jobs["gate"]["steps"] if s.get("name") == "Resolve withdrawn findings' threads")
         self.assertTrue(resolve_step["continue-on-error"])
         self.assertIn("resolve-threads", resolve_step["run"])
+        self.assertEqual(resolve_step["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
         # Evaluating the gate comes first, so resolving threads can't run the job out of time before it.
-        self.assertLess(gate_steps.index("Evaluate AI reviews and approve"), gate_steps.index("Create thread-resolution token"))
+        self.assertLess(gate_steps.index("Evaluate AI reviews and approve"), gate_steps.index("Resolve withdrawn findings' threads"))
         self.assertLess(resolve_step["timeout-minutes"], jobs["gate"]["timeout-minutes"])
 
 

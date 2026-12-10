@@ -253,7 +253,7 @@ jobs:
 ## Repository prerequisites
 
 1. Add the repository's `environment:ai-review-gate` OIDC subject to `ai_review_github_oidc_subjects` in `Gradiated/infrastructure` (`environments/prod/us-east-1/terraform/tailscale/terragrunt.hcl`).
-2. Install the `gradiated-review` GitHub App on the repository. It needs read and write access to pull requests, commit statuses and contents (contents only for resolving review threads; only the gate job's token asks for it), and read access to checks.
+2. Install the `gradiated-review` GitHub App on the repository.
 3. Create the `ai-review-gate` environment with deployment branch policy restricted to `main`, containing secrets:
    - `AI_REVIEW_APP_PRIVATE_KEY`
    - `INTERNAL_AI_GATEWAY_API_KEY`

@@ -605,31 +605,16 @@ jobs:
           CODEX_JOB_RESULT: ${{ needs.prepare.outputs.run_codex == 'true' && needs.codex-review.result || '' }}
         run: python3 "$RUNNER_TEMP/review-work/ai_review.py" evaluate-gate
 
-      # GitHub doesn't document what an app token needs to resolve review threads, and
-      # pull-requests write alone may not do it, so this token also asks for contents
-      # write. Only this job, which runs no model, gets it: the reviewer jobs mint their
-      # tokens on runners where the model has just run. Failures are retried next gate run.
-      - name: Create thread-resolution token
-        id: threads-token
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.AI_REVIEW_APP_CLIENT_ID }}
-          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
-          permission-pull-requests: write
-          permission-contents: write
-
-      - name: Warn that withdrawn findings' threads can't be resolved
-        if: ${{ !cancelled() && steps.threads-token.outcome != 'success' }}
-        run: echo "::warning::Could not mint a token with contents write, so withdrawn findings' threads stay open. Check the gradiated-review app's permissions on this repository."
-
       # After the gate, so a slow GitHub can't run the job out of time before it evaluates.
+      # Failures show as warnings and are retried on the next gate run. GitHub doesn't
+      # document what an app token needs to resolve threads; if pull-requests write isn't
+      # enough, give this step its own token with contents write, not the reviewer jobs,
+      # which mint their tokens on runners where the model has just run.
       - name: Resolve withdrawn findings' threads
-        if: ${{ !cancelled() && steps.threads-token.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.app-token.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 3
         env:
-          GH_TOKEN: ${{ steps.threads-token.outputs.token }}
-          APP_SLUG: ${{ steps.threads-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: python3 "$RUNNER_TEMP/review-work/ai_review.py" resolve-threads

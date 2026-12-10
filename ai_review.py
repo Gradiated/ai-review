@@ -2248,7 +2248,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
-    # The gate job resolves withdrawn findings' threads; this job's token can't (see review.yml).
+    # The gate job resolves withdrawn findings' threads, from a fresh read on every pass, so it retries.
     # A follow-up run for threads this run left over is queued only after it posted an answer, so
     # it can't loop, even on a thread too long for prepare to see the other run's answer.
     write_github_outputs({"replied": "true" if posted else "false"})

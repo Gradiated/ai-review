@@ -1920,6 +1920,20 @@ def _codex_common_args(*, model: str, effort: str, gateway_url: str) -> list[str
     ]
 
 
+# Calibration appended to Claude's system prompt so offline/speculative checks
+# don't become blocking P1 (`important`) findings.
+CLAUDE_SEVERITY_GUIDANCE = """\
+# Severity calibration
+
+Your `important` findings block merging as P1; `pre_existing` maps to P2 (non-blocking) and `nit` maps to P3 (non-blocking).
+
+- Reserve `important` strictly for concrete, verified bugs, security vulnerabilities, data loss, or broken behavior that you can directly demonstrate from the diff and code in this repository.
+- Do NOT emit `important` findings for speculative risks, hypothetical failures in external or upstream repositories, tags, or packages you cannot inspect offline (such as bumped GitHub Action or reusable workflow SHAs), or "please verify / check that X" reminders.
+- If an external reference cannot be verified from this checkout, note it briefly in your review summary or at most as a `nit` — never as `important`.
+- Do not raise hypothetical edge cases or style/policy preferences as `important`. When in doubt between `important` and `nit`, choose `nit` or omit the finding.
+"""
+
+
 def _run_claude(
     *,
     checkout: Path,
@@ -1953,12 +1967,16 @@ def _run_claude(
         "--max-turns",
         "30",
     ]
+    system_prompt = (
+        f"{CLAUDE_SEVERITY_GUIDANCE}\n\n{context_instructions}"
+        if context_instructions
+        else CLAUDE_SEVERITY_GUIDANCE
+    )
     with tempfile.TemporaryDirectory(prefix="claude-home-") as tmp_home:
-        if context_instructions:
-            # `/code-review` parses its own arguments, so earlier findings go in the system prompt.
-            context_file = Path(tmp_home) / "review-context.md"
-            context_file.write_text(context_instructions, encoding="utf-8")
-            cmd.extend(["--append-system-prompt-file", str(context_file)])
+        # `/code-review` parses its own arguments, so severity calibration and earlier findings go in the system prompt.
+        context_file = Path(tmp_home) / "review-context.md"
+        context_file.write_text(system_prompt, encoding="utf-8")
+        cmd.extend(["--append-system-prompt-file", str(context_file)])
         env = _claude_env(tmp_home, gateway_url, api_key)
         proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True, timeout=timeout_s)
     if proc.returncode != 0:

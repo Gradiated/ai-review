@@ -1756,12 +1756,15 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
     def test_claude_gets_context_via_system_prompt_file(self):
         call, result, base = self._run_reviewer("claude", self.CONTEXT)
         self.assertTrue(call["args"][call["args"].index("-p") + 1].startswith(f"/code-review {base}..."))
+        self.assertIn("Reserve `important` strictly for concrete, verified bugs", call["system_append"])
         self.assertIn("x is always set by load().", call["system_append"])
         self.assertIn("You are the Claude reviewer.", call["system_append"])
         self.assertEqual(result["context"], {"findings": 1, "posts": 1})
 
         fresh_call, fresh_result, _ = self._run_reviewer("claude", None)
-        self.assertNotIn("--append-system-prompt-file", fresh_call["args"])
+        self.assertIn("--append-system-prompt-file", fresh_call["args"])
+        self.assertIn("Reserve `important` strictly for concrete, verified bugs", fresh_call["system_append"])
+        self.assertNotIn("<prior_review_context>", fresh_call["system_append"])
         self.assertNotIn("context", fresh_result)
 
     def test_codex_gets_context_as_custom_review_prompt(self):

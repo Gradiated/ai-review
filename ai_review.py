@@ -2169,7 +2169,7 @@ def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dic
         return {}
     try:
         comments = gh_api(f"repos/{repo}/pulls/{pr}/comments", token=token, paginate=True) or []
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"Could not read earlier re-checks, so none are skipped: {exc}", file=sys.stderr)
         return {}
     answered: dict[int, list[tuple[str, int]]] = {}
@@ -2199,9 +2199,20 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     if reviewer not in REVIEWERS:
         raise RuntimeError(f"Unknown reviewer in thread re-check results: {reviewer!r}")
     commit = str(data.get("commit") or "")
+    try:
+        head = str((((gh_api(f"repos/{repo}/pulls/{pr}", token=token) or {}).get("head")) or {}).get("sha") or "")
+    except (RuntimeError, ValueError) as exc:
+        head = ""
+        print(f"Could not read the PR head, so answering anyway: {exc}", file=sys.stderr)
+    if head and commit and head != commit:
+        # The run for the new head re-checks these replies itself; an answer about older code
+        # posted after its answer would count as the latest re-check.
+        print(f"PR #{pr} moved from {commit[:7]} to {head[:7]}; leaving these replies to the run for {head[:7]}.")
+        write_github_outputs({"replied": "false"})
+        return 0
     answered = answered_thread_checks(repo, pr, token, os.environ.get("APP_SLUG", ""))
     failures = 0
-    posted = 0
+    progress = 0
     for check in data.get("checks") or []:
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
@@ -2215,6 +2226,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         # commit, or newer ones on any commit, so this answer adds nothing or is already stale.
         if any(s > seen or (s == seen and c == commit) for c, s in answered.get(finding_id, [])):
             print(f"Finding {finding_id}'s replies were already re-checked by another run; not answering again.")
+            progress += 1  # Answered all the same, so the follow-up run still has something to build on.
             continue
         body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=commit, check=check)
         try:
@@ -2224,13 +2236,13 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
                 method="POST",
                 json_body={"body": body},
             )
-            posted += 1
+            progress += 1
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
     # The gate job resolves withdrawn findings' threads; this job's token can't (see review.yml).
     # A follow-up run for threads this run left over is queued only after progress, so it can't loop.
-    write_github_outputs({"replied": "true" if posted else "false"})
+    write_github_outputs({"replied": "true" if progress else "false"})
     return 1 if failures else 0
 
 

@@ -948,9 +948,13 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertEqual(gate_tokens["threads-token"]["permission-contents"], "write")
         users = [s["name"] for s in jobs["gate"]["steps"] if "steps.threads-token.outputs.token" in yaml.safe_dump(s)]
         self.assertEqual(users, ["Resolve withdrawn findings' threads"])
+        gate_steps = [s.get("name") for s in jobs["gate"]["steps"]]
         resolve_step = next(s for s in jobs["gate"]["steps"] if s.get("name") == "Resolve withdrawn findings' threads")
         self.assertTrue(resolve_step["continue-on-error"])
         self.assertIn("resolve-threads", resolve_step["run"])
+        # Evaluating the gate comes first, so resolving threads can't run the job out of time before it.
+        self.assertLess(gate_steps.index("Evaluate AI reviews and approve"), gate_steps.index("Create thread-resolution token"))
+        self.assertLess(resolve_step["timeout-minutes"], jobs["gate"]["timeout-minutes"])
 
 
 def make_thread(
@@ -1615,10 +1619,10 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
             {**base, "finding_id": 8000, "seen": 8001},
         ]
 
-        def run(checks, returncode):
+        def run(checks, returncode, commit=HEAD):
             with tempfile.TemporaryDirectory() as tmp:
                 result = Path(tmp) / "threads.json"
-                result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": checks}))
+                result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": commit, "checks": checks}))
                 return self._run_cmd(["post-thread-replies", "--result", str(result)], fixture, returncode=returncode)
 
         # Checks without a valid `seen` aren't answered, and fail the step.
@@ -1628,6 +1632,12 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
         # A newer reply after the other run's answer still gets one.
         _, writes_newer = run([{**checks[1], "seen": 3003}], 0)
         self.assertEqual([w["endpoint"].rsplit("/", 2)[-2] for w in writes_newer], ["3000"])
+        # Replies another run already answered still count as progress for the follow-up run.
+        out_skipped, writes_skipped = run([checks[1]], 0)
+        self.assertEqual((out_skipped["replied"], writes_skipped), ("true", []))
+        # Once the PR has moved on, the run for the new head answers instead.
+        out_moved, writes_moved = run([checks[0]], 0, commit=MID)
+        self.assertEqual((out_moved["replied"], writes_moved), ("false", []))
 
     def test_post_thread_replies_answers_in_the_thread(self):
         with tempfile.TemporaryDirectory() as tmp:

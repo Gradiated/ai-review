@@ -57,7 +57,7 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.7
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.5.0
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
     # there before any caller pins it. Reviews, approvals and replies are posted
@@ -118,7 +118,7 @@ jobs:
       !github.event.pull_request.draft &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.3.7
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@<40-char-sha> # v1.5.0
     permissions:
       actions: write
       pull-requests: read
@@ -231,7 +231,7 @@ jobs:
         github.event.workflow_run.actor.login != 'dependabot[bot]' &&
         github.event.workflow_run.pull_requests[0] != null &&
         github.event.workflow_run.pull_requests[0].base.ref == 'main')
-    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.3.7
+    uses: Gradiated/ai-review/.github/workflows/review.yml@<40-char-sha> # v1.5.0
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
     # there before any caller pins it. Reviews, approvals and replies are posted
@@ -271,7 +271,8 @@ jobs:
   - **Explanations** (the input can't occur, it's handled elsewhere, it's intended) are checked against the code. A finding is dropped if the explanation holds up and re-raised, naming whose reply it disputes, if not.
   - **Decisions** (risk accepted, won't fix, deferred to a follow-up, out of scope, deliberate trade-off) are respected even though the issue is still in the code. That holds whether the decision is in a reply, a comment, a review thread or the PR description, and it covers issues never raised as findings. The one exception is a decision that clearly misunderstands the issue, e.g. accepting a "minor" risk that actually loses data. Only owners, members and collaborators can make decisions; an outside contributor's PR description can't accept a risk for the project.
   - **Re-reviews:** reviewers drop fixed findings, re-report an unfixed P0/P1 nobody has answered, and don't repeat earlier P2/P3 findings.
-  - **Replies on a finding:** to dispute a finding or accept its risk, reply on it (resolving it is optional). A reply on any Claude or Codex finding, P0 to P3, has the reviewer that raised it re-check just that finding against the current code and the thread, without a push and without a full review. It answers in the thread: withdrawn, or still stands at the same or a lower severity (never higher). A withdrawn or lowered P0/P1 stops blocking the gate, and the gate resolves a withdrawn finding's thread, so repos that require resolved threads can merge. A newer reply gets another re-check, and the latest one counts. To dispute a withdrawal, reply in the thread and unresolve it: the gate leaves it open while your reply waits for its re-check and resolves it again only if the finding is withdrawn again (unresolving without a reply is undone on the next gate run). An overlapping run skips replies already answered on the same commit, and on a same-repo, non-draft PR a run overtaken by a push leaves its answers to the run for the new commit. Up to 4 threads per reviewer per run, P0/P1 findings first, then unresolved threads, then newest replies; the run queues another for the rest. Same-repo PRs only: fork PRs can't dispatch workflows from a reply, so comment `@gradiated-review` instead.
+  - **Resolving a finding you disagree with:** every inline review finding includes `_If you disagree with this finding, you can resolve the thread._` Resolving a P0/P1 finding thread (by a collaborator/maintainer with write access, or anyone in a private repo) clears that blocker from the merge gate without requiring a code change. Threads the gate resolved after a withdrawal don't count, so a later re-check that keeps the finding still blocks. Once all P0/P1 findings are addressed or resolved, comment `@gradiated-review` to approve immediately (or wait for the 15-minute sweep). To request a fresh re-review even after threads are resolved, comment `/rereview` (or `@gradiated-review rereview` / `/review --force`).
+  - **Replies on a finding:** to dispute a finding or accept its risk, reply on it (or resolve the thread directly if you disagree). A reply on any Claude or Codex finding, P0 to P3, has the reviewer that raised it re-check just that finding against the current code and the thread, without a push and without a full review. It answers in the thread: withdrawn, or still stands at the same or a lower severity (never higher). A withdrawn or lowered P0/P1 stops blocking the gate, and the gate resolves a withdrawn finding's thread, so repos that require resolved threads can merge. A newer reply gets another re-check, and the latest one counts. To dispute a withdrawal, reply in the thread and unresolve it: the gate leaves it open while your reply waits for its re-check and resolves it again only if the finding is withdrawn again (unresolving without a reply is undone on the next gate run). An overlapping run skips replies already answered on the same commit, and on a same-repo, non-draft PR a run overtaken by a push leaves its answers to the run for the new commit. Up to 4 threads per reviewer per run, P0/P1 findings first, then unresolved threads, then newest replies; the run queues another for the rest. Same-repo PRs only: fork PRs can't dispatch workflows from a reply, so comment `@gradiated-review` instead.
   - Review summaries note how much of this was considered. If the context is too large, decisions and answered or blocking findings are kept first. If it can't be fetched, the review runs without it.
-- **Dual-reviewer approval gate:** `gate` waits for both reviewers and posts `APPROVE` when both pass with zero blocking (`P0`/`P1`) findings (P2/P3 findings and unresolved review comments do not block approval), every earlier blocking finding is followed by a later clean review from that reviewer (of a newer commit, or a re-review of the same commit after `@gradiated-review`) or was withdrawn or lowered below P1 by a re-check in its thread, and neither reviewer failed on `head`.
-- **Commands:** Comment `@gradiated-review` or `/review` (with write access) to re-check, retry a missing/failed/fork PR review, or re-review the current commit with any reviewer that is still blocking on it; comment `/review --force` to force both reviewers to re-run on the current commit.
+- **Dual-reviewer approval gate:** `gate` waits for both reviewers and posts `APPROVE` when both pass with zero unaddressed blocking (`P0`/`P1`) findings (P2/P3 findings and unresolved P2/P3 threads do not block approval), every earlier blocking finding is followed by a later clean review from that reviewer, was withdrawn or lowered below P1 by a re-check in its thread, or had its review thread resolved by a trusted collaborator, and neither reviewer failed on `head`.
+- **Commands:** Comment `@gradiated-review` or `/review` (with write access) to re-check (approving immediately if all P0/P1s are resolved) or retry a missing/failed/fork PR review; comment `/rereview`, `@gradiated-review rereview`, or `/review --force` to force both reviewers to re-run on the current commit even when all threads are resolved.

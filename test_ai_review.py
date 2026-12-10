@@ -927,6 +927,8 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("needs.claude-review.outputs.replied == 'true'", follow_up["if"])
         self.assertIn("--ref main -f pr=\"$PR\" -f mode=review", follow_up["steps"][0]["run"])
         self.assertNotIn("secrets.", yaml.safe_dump(follow_up))
+        self.assertIn("startsWith(github.event.comment.body, '/rereview')", workflow)
+        self.assertIn("reviewThreads(first: 100)", workflow)
         # Ensure LLM execution steps do not receive GitHub App private key or GH_TOKEN.
         for step_name in (
             "- name: Run Claude /code-review",
@@ -1902,12 +1904,15 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
     def test_claude_gets_context_via_system_prompt_file(self):
         call, result, base = self._run_reviewer("claude", self.CONTEXT)
         self.assertTrue(call["args"][call["args"].index("-p") + 1].startswith(f"/code-review {base}..."))
+        self.assertIn("Reserve `important` strictly for concrete, verified bugs", call["system_append"])
         self.assertIn("x is always set by load().", call["system_append"])
         self.assertIn("You are the Claude reviewer.", call["system_append"])
         self.assertEqual(result["context"], {"findings": 1, "posts": 1})
 
         fresh_call, fresh_result, _ = self._run_reviewer("claude", None)
-        self.assertNotIn("--append-system-prompt-file", fresh_call["args"])
+        self.assertIn("--append-system-prompt-file", fresh_call["args"])
+        self.assertIn("Reserve `important` strictly for concrete, verified bugs", fresh_call["system_append"])
+        self.assertNotIn("<prior_review_context>", fresh_call["system_append"])
         self.assertNotIn("context", fresh_result)
 
     def test_codex_gets_context_as_custom_review_prompt(self):
@@ -1926,6 +1931,194 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
         self.assertIn(f"--base={fresh_base}", fresh_call["args"])
         self.assertNotIn("-", fresh_call["args"])
         self.assertIsNone(fresh_call["stdin"])
+
+
+class ResolvedFindingTests(GhHarness, unittest.TestCase):
+    def test_inline_finding_includes_resolve_hint_and_round_trips_cleanly(self):
+        rendered = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref", body="cfg may be None."))
+        self.assertIn("If you disagree with this finding, you can resolve the thread", rendered)
+        parsed = ai_review.parse_rendered_finding(rendered, with_location=False)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["body"], "cfg may be None.")
+        # Body-only (outside diff hunks) finding has no thread to resolve.
+        body_only = ai_review.format_finding_markdown(
+            "claude", make_finding("P1", "Null deref", body="cfg may be None."), include_location=True
+        )
+        self.assertNotIn("resolve the thread", body_only)
+
+    def test_resolving_all_blocking_threads_clears_block_and_approves(self):
+        p1_a = ai_review.format_finding_markdown("claude", make_finding("P1", "Bug A"))
+        p1_b = ai_review.format_finding_markdown("claude", make_finding("P1", "Bug B"))
+        reviews = [
+            make_marker_review(review_id=1, reviewer="claude", commit=HEAD, blocking_count=2, finding_count=2),
+            make_marker_review(review_id=2, reviewer="codex", commit=HEAD, blocking_count=0, model="gpt-6.2-sol"),
+        ]
+        comments = [
+            {"id": 1001, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD, "body": p1_a},
+            {"id": 1002, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD, "body": p1_b},
+        ]
+
+        # Resolving only 1 of 2 P1 threads still blocks.
+        _, writes_partial = self._run_cmd(
+            ["evaluate-gate"],
+            self._base_fixture(
+                reviews=reviews,
+                comments=comments,
+                threads=[
+                    make_thread(p1_a, first_id=1001, resolved=True, resolved_by="joshsny"),
+                    make_thread(p1_b, first_id=1002, resolved=False),
+                ],
+                roles={"joshsny": "write"},
+            ),
+        )
+        self.assertEqual(writes_partial[0]["state"], "failure")
+        self.assertEqual(writes_partial[1]["event"], "COMMENT")
+
+        # Resolving both P1 threads by a trusted writer approves!
+        _, writes_resolved = self._run_cmd(
+            ["evaluate-gate"],
+            self._base_fixture(
+                reviews=reviews,
+                comments=comments,
+                threads=[
+                    make_thread(p1_a, first_id=1001, resolved=True, resolved_by="joshsny"),
+                    make_thread(p1_b, first_id=1002, resolved=True, resolved_by="joshsny"),
+                ],
+                roles={"joshsny": "write"},
+            ),
+        )
+        self.assertEqual(writes_resolved[0]["state"], "success")
+        self.assertEqual(writes_resolved[1]["event"], "APPROVE")
+        self.assertIn("all blocking P0/P1 findings addressed or resolved", writes_resolved[1]["body"])
+
+    def test_untrusted_resolver_cannot_clear_p1_on_public_repo_but_private_repo_allows(self):
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Bug A"))
+        reviews = [
+            make_marker_review(review_id=1, reviewer="claude", commit=HEAD, blocking_count=1, finding_count=1),
+            make_marker_review(review_id=2, reviewer="codex", commit=HEAD, blocking_count=0, model="gpt-6.2-sol"),
+        ]
+        comments = [
+            {"id": 1001, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD, "body": p1},
+        ]
+        threads = [make_thread(p1, first_id=1001, resolved=True, resolved_by="outsider")]
+
+        # Public repo + non-writer resolver -> still blocks!
+        _, writes_public = self._run_cmd(
+            ["evaluate-gate"],
+            self._base_fixture(
+                private=False,
+                reviews=reviews,
+                comments=comments,
+                threads=threads,
+                roles={"outsider": "read"},
+            ),
+        )
+        self.assertEqual(writes_public[0]["state"], "failure")
+        self.assertEqual(writes_public[1]["event"], "COMMENT")
+
+        # Private repo -> trusted and approves!
+        _, writes_private = self._run_cmd(
+            ["evaluate-gate"],
+            self._base_fixture(
+                private=True,
+                reviews=reviews,
+                comments=comments,
+                threads=threads,
+                roles={"outsider": "read"},
+            ),
+        )
+        self.assertEqual(writes_private[0]["state"], "success")
+        self.assertEqual(writes_private[1]["event"], "APPROVE")
+
+    def test_thread_the_gate_resolved_does_not_dismiss_a_kept_p1(self):
+        # The gate resolved this thread after a withdrawal (resolvedBy is null for an app); a later
+        # re-check kept the P1. Even in a private repo, where any person's resolution counts, it blocks.
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Bug A"))
+        withdraw, keep = (
+            ai_review.format_thread_reply(
+                reviewer="claude",
+                model="claude-opus-5-5",
+                commit=HEAD,
+                check={"original_severity": "P1", "verdict": verdict, "severity": "P1", "reply": "ok", "seen": seen},
+            )
+            for verdict, seen in (("withdraw", 1002), ("keep", 1004))
+        )
+        replies = [("joshsny", "User", "MEMBER", "Not reachable."), (APP, "Bot", "NONE", withdraw), ("joshsny", "User", "MEMBER", "It is."), (APP, "Bot", "NONE", keep)]
+        comments = [{"id": 1001, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD, "body": p1}]
+        for offset, (login, _, _, body) in enumerate(replies, 1):
+            comments.append({"id": 1001 + offset, "pull_request_review_id": 10 + offset, "user": {"login": APP_BOT if login == APP else login}, "in_reply_to_id": 1001, "original_commit_id": HEAD, "body": body})
+        reviews = [
+            make_marker_review(review_id=1, reviewer="claude", commit=HEAD, blocking_count=1, finding_count=1),
+            make_marker_review(review_id=2, reviewer="codex", commit=HEAD, model="gpt-6.2-sol"),
+        ]
+        for resolved_by, state in ((None, "failure"), (APP_BOT, "failure"), ("joshsny", "success")):
+            with self.subTest(resolved_by=resolved_by):
+                thread = make_thread(p1, first_id=1001, replies=replies, resolved=True, resolved_by=resolved_by)
+                fixture = self._base_fixture(private=True, reviews=reviews, comments=comments, threads=[thread])
+                _, writes = self._run_cmd(["evaluate-gate"], fixture)
+                self.assertEqual(writes[0]["state"], state)
+
+    def test_prepare_approves_immediately_on_mention_and_allows_rereview_when_resolved(self):
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Bug A"))
+        fixture = self._base_fixture(
+            reviews=[
+                make_marker_review(review_id=1, reviewer="claude", commit=HEAD, blocking_count=1, finding_count=1),
+                make_marker_review(review_id=2, reviewer="codex", commit=HEAD, blocking_count=0, model="gpt-6.2-sol"),
+            ],
+            comments=[
+                {"id": 1001, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD, "body": p1},
+            ],
+            threads=[make_thread(p1, first_id=1001, resolved=True, resolved_by="joshsny")],
+            roles={"joshsny": "write"},
+        )
+
+        # `@gradiated-review` after resolving all P0/P1s skips LLMs and goes straight to gate approval.
+        out_check, _ = self._run_cmd(
+            ["prepare"],
+            fixture,
+            {
+                "EVENT": "issue_comment",
+                "COMMENTER": "joshsny",
+                "COMMENTER_TYPE": "User",
+                "COMMENT_ID": "55",
+                "COMMENT_BODY": "@gradiated-review",
+            },
+        )
+        self.assertEqual((out_check["run_gate"], out_check["run_claude"], out_check["run_codex"]), ("true", "false", "false"))
+
+        # `/rereview` or `@gradiated-review rereview` forces both reviewers to re-run even when resolved.
+        for cmd in ("/rereview", "/re-review", "@gradiated-review rereview", "/review --force"):
+            with self.subTest(cmd=cmd):
+                out_re, _ = self._run_cmd(
+                    ["prepare"],
+                    fixture,
+                    {
+                        "EVENT": "issue_comment",
+                        "COMMENTER": "joshsny",
+                        "COMMENTER_TYPE": "User",
+                        "COMMENT_ID": "56",
+                        "COMMENT_BODY": cmd,
+                    },
+                )
+                self.assertEqual((out_re["run_gate"], out_re["run_claude"], out_re["run_codex"]), ("true", "true", "true"))
+
+    def test_prepare_uses_incremental_base_after_previous_p1_was_resolved(self):
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Bug A"))
+        fixture = self._base_fixture(
+            reviews=[
+                make_marker_review(review_id=1, reviewer="claude", commit=MID, blocking_count=1, finding_count=1),
+                make_marker_review(review_id=2, reviewer="codex", commit=MID, blocking_count=0, model="gpt-6.2-sol"),
+            ],
+            comments=[
+                {"id": 1001, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": MID, "body": p1},
+            ],
+            threads=[make_thread(p1, first_id=1001, resolved=True, resolved_by="joshsny")],
+            roles={"joshsny": "write"},
+        )
+        out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "pull_request_target"})
+        self.assertEqual((out["run_claude"], out["run_codex"]), ("true", "true"))
+        self.assertEqual(out["claude_review_base"], MID)
+        self.assertEqual(out["codex_review_base"], MID)
 
 
 if __name__ == "__main__":

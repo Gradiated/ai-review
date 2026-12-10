@@ -1109,7 +1109,8 @@ def pending_thread_checks(
     """Finding threads with a reply the reviewer that raised the finding hasn't answered yet.
 
     A thread is pending when a trusted human post in it is newer (by comment id) than every
-    post an earlier re-check had seen. Most recent replies first, capped per reviewer.
+    post an earlier re-check had seen. Ordered for cap_thread_checks: blocking (P0/P1) findings
+    first, since those hold up the gate, then unresolved before resolved, then newest reply first.
     """
     app_slug = _bare_login(app_login)
     pending: dict[str, list[dict[str, Any]]] = {r: [] for r in REVIEWERS}
@@ -1154,15 +1155,27 @@ def pending_thread_checks(
         )
 
     for reviewer in REVIEWERS:
-        kept: list[dict[str, Any]] = []
-        used = 2
-        for item in sorted(pending[reviewer], key=lambda i: -i["seen"])[:THREAD_CHECKS_MAX_PER_REVIEWER]:
-            cost = len(json.dumps(item, separators=(",", ":"))) + 1
-            if used + cost <= THREAD_CHECKS_MAX_CHARS:
-                kept.append(item)
-                used += cost
-        pending[reviewer] = kept
+        pending[reviewer].sort(key=lambda i: (i["severity"] not in BLOCKING_SEVERITIES, i["resolved"], -i["seen"]))
     return pending
+
+
+def cap_thread_checks(
+    pending: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, list[dict[str, Any]]], int]:
+    """What one run re-checks, in pending_thread_checks' order, and how many threads it leaves for later."""
+    kept: dict[str, list[dict[str, Any]]] = {}
+    deferred = 0
+    for reviewer in REVIEWERS:
+        kept[reviewer] = []
+        used = 2
+        for item in pending.get(reviewer) or []:
+            cost = len(json.dumps(item, separators=(",", ":"))) + 1
+            if len(kept[reviewer]) < THREAD_CHECKS_MAX_PER_REVIEWER and used + cost <= THREAD_CHECKS_MAX_CHARS:
+                kept[reviewer].append(item)
+                used += cost
+            else:
+                deferred += 1
+    return kept, deferred
 
 
 def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha: str, merge_base: str) -> str:
@@ -1593,6 +1606,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
     review_bases = {"claude": "", "codex": ""}
     review_context = ""
     thread_checks: dict[str, list[dict[str, Any]]] = {r: [] for r in REVIEWERS}
+    threads_deferred = 0
     reviews_raw: list[dict[str, Any]] = []
     discussion: dict[str, list[dict[str, Any]]] | None = None
 
@@ -1654,15 +1668,19 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
     discussion = fetch_discussion(repo, pr, token)
     if discussion is not None:
         # Replies on findings get a re-check of just that finding by the reviewer that raised it.
-        thread_checks = pending_thread_checks(
-            threads=discussion["threads"],
-            app_login=app_login,
-            pr_author=(pr_data.get("user") or {}).get("login") or "",
-            repo_private=_repo_private(pr_data),
+        thread_checks, threads_deferred = cap_thread_checks(
+            pending_thread_checks(
+                threads=discussion["threads"],
+                app_login=app_login,
+                pr_author=(pr_data.get("user") or {}).get("login") or "",
+                repo_private=_repo_private(pr_data),
+            )
         )
         for r in REVIEWERS:
             if thread_checks[r]:
                 print(f"{REVIEWER_LABELS[r]} will re-check {len(thread_checks[r])} finding thread(s) with new replies.")
+        if threads_deferred:
+            print(f"{threads_deferred} more finding thread(s) with new replies wait for a follow-up run.")
 
     if run_claude or run_codex:
         review_context = collect_review_context(
@@ -1692,6 +1710,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
             "review_context": review_context,
             "claude_threads": json.dumps(thread_checks["claude"], separators=(",", ":")) if thread_checks["claude"] else "",
             "codex_threads": json.dumps(thread_checks["codex"], separators=(",", ":")) if thread_checks["codex"] else "",
+            "threads_deferred": "true" if threads_deferred else "false",
             "requested": "true" if requested else "false",
             "head_sha": head_sha,
             "base_sha": base_sha,
@@ -2043,6 +2062,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     if reviewer not in REVIEWERS:
         raise RuntimeError(f"Unknown reviewer in thread re-check results: {reviewer!r}")
     failures = 0
+    posted = 0
     for check in data.get("checks") or []:
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
@@ -2055,9 +2075,12 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
                 method="POST",
                 json_body={"body": body},
             )
+            posted += 1
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
+    # A follow-up run for threads this run left over is queued only after progress, so it can't loop.
+    write_github_outputs({"replied": "true" if posted else "false"})
     return 1 if failures else 0
 
 

@@ -97,6 +97,7 @@ FINDING_HEADER_RE = re.compile(
 FINDINGS_SECTION_RE = re.compile(r"^### Findings(?: \(outside diff hunks\))?[ \t]*$", re.MULTILINE)
 CONTEXT_TAG_RE = re.compile(r"<(/?)(prior_review_context|finding_thread|finding|reply|comment)\b", re.IGNORECASE)
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+WRITE_ROLES = ("admin", "maintain", "write")  # Repository roles that can request reviews and make decisions.
 CONTEXT_VERSION = 2
 CONTEXT_MAX_CHARS = 48000  # Passed between jobs via an env var (Linux caps one at 128 KiB).
 CONTEXT_FIELD_MAX_CHARS = 1200  # AI finding bodies.
@@ -649,7 +650,8 @@ def _context_role(login: str, user_type: str, association: str, pr_author: str, 
     """Role label for a human whose posts inform the review, or None to ignore them.
 
     Owners, members and collaborators (including a PR author who is one) can make
-    decisions such as accepting a risk. In a private repository everyone who can comment
+    decisions such as accepting a risk; trust_writers has already marked anyone with write
+    access as a collaborator. In a private repository everyone who can comment
     was given access, so they all count as collaborators (author_association also
     under-reports there, e.g. for private org membership). A PR author from outside the
     repository is kept so their explanations can be checked, but is labelled so they carry
@@ -1437,6 +1439,55 @@ def _repo_private(pr_data: dict[str, Any]) -> bool:
     return repo.get("visibility", "private" if repo.get("private") else "public") == "private"
 
 
+def trust_writers(
+    *,
+    repo: str,
+    token: str,
+    pr_data: dict[str, Any],
+    reviews_raw: list[dict[str, Any]],
+    discussion: dict[str, list[dict[str, Any]]] | None,
+) -> None:
+    """Mark people with write access as collaborators wherever author_association under-reports them.
+
+    In a public or internal repository, GitHub reports an org member whose membership is private
+    as CONTRIBUTOR or NONE to viewers outside the org, the review app included. Their write access
+    still shows in the repository permission, which `@gradiated-review` requests already go by.
+    Private repositories trust every commenter anyway, so they need no lookups.
+    """
+    if _repo_private(pr_data):
+        return
+    writers: dict[str, bool] = {}
+
+    def upgrade(holder: dict[str, Any], key: str, login: str, user_type: str) -> None:
+        if user_type != "User" or not login or (holder.get(key) or "").upper() in TRUSTED_ASSOCIATIONS:
+            return
+        if login not in writers:
+            try:
+                perm = gh_api(f"repos/{repo}/collaborators/{login}/permission", token=token) or {}
+                writers[login] = perm.get("role_name", "") in WRITE_ROLES
+            except Exception as exc:  # noqa: BLE001 - an unknown user is simply not trusted.
+                print(f"Could not read {login}'s repository permission: {exc}", file=sys.stderr)
+                writers[login] = False
+        if writers[login]:
+            holder[key] = "COLLABORATOR"
+
+    def upgrade_rest(item: dict[str, Any]) -> None:
+        user = item.get("user") or {}
+        upgrade(item, "author_association", user.get("login") or "", user.get("type") or "")
+
+    upgrade_rest(pr_data)
+    for review in reviews_raw:
+        upgrade_rest(review)
+    if discussion is None:
+        return
+    for comment in discussion["issue_comments"]:
+        upgrade_rest(comment)
+    for thread in discussion["threads"]:
+        for node in (thread.get("comments") or {}).get("nodes") or []:
+            author = node.get("author") or {}
+            upgrade(node, "authorAssociation", author.get("login") or "", author.get("__typename") or "")
+
+
 def set_commit_status(
     *,
     repo: str,
@@ -1553,7 +1604,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
             return 0
         perm = gh_api(f"repos/{repo}/collaborators/{commenter}/permission", token=token)
         role = (perm or {}).get("role_name", "")
-        if role not in ("admin", "maintain", "write"):
+        if role not in WRITE_ROLES:
             print(f"Ignoring review request from {commenter} ({role})")
             write_github_outputs(skip_outputs)
             return 0
@@ -1666,6 +1717,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
     # Every run re-checks findings with unanswered replies, gate-only ones included: any of them can
     # replace a reply's queued run in the PR's concurrency group, and that reply must not be lost.
     discussion = fetch_discussion(repo, pr, token)
+    trust_writers(repo=repo, token=token, pr_data=pr_data, reviews_raw=reviews_raw, discussion=discussion)
     if discussion is not None:
         # Replies on findings get a re-check of just that finding by the reviewer that raised it.
         thread_checks, threads_deferred = cap_thread_checks(

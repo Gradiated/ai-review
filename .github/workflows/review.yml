@@ -7,6 +7,10 @@
 # - `prepare`: checks trigger/permissions, skips drafts & forks on automatic
 #   pull_request_target runs, and skips any reviewer that already completed a
 #   review on the current head commit (unless `force: true` or `/review --force`).
+#   It also collects the PR description and discussion from the PR author and
+#   collaborators, plus earlier AI findings with their thread state and replies, so
+#   reviewers respect accepted risks and won't-fix decisions and later runs are
+#   re-reviews that do not repeat findings already answered or resolved.
 # - `claude-review` & `codex-review`: run in parallel using the built-in CLI
 #   review commands (`claude --bare -p "/code-review ..."` and
 #   `codex exec review --base ...`) via the tailnet Internal AI Gateway
@@ -16,11 +20,16 @@
 # - `gate`: waits for both reviewers, updates `AI review passed`, and approves
 #   when both Claude and Codex passed with no blocking P0/P1 findings (P2/P3
 #   findings and unresolved review threads do not block approval), every
-#   earlier P0/P1 was followed by a clean review of a newer commit from that
-#   reviewer, and neither failed on `head`.
+#   earlier P0/P1 was followed by a later clean review from that reviewer (of a
+#   newer commit, or a re-review of the same commit), and neither failed on `head`.
 # - `sweep`: on `schedule`, dispatches `mode=gate-only` for PRs with
 #   `AI review passed` that are not yet approved, and `mode=review` for open
 #   Dependabot or missed same-repo PRs.
+# - `reply-trigger`: on `pull_request_review_comment`, when someone replies on a
+#   P0/P1 finding, dispatches `mode=review` so the blocked reviewer re-reviews the
+#   same commit with the reply (review jobs only run on main's environment, so a
+#   reply can't run them directly). A later clean review of a commit clears that
+#   reviewer's earlier block on it.
 name: Gradiated AI Review
 
 on:
@@ -128,6 +137,44 @@ jobs:
             gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$pr" -f mode=review < /dev/null
           done < review_prs.txt
 
+  # A reply on a blocking (P0/P1) AI finding asks for a re-review of the same commit.
+  # Runs without the review environment or secrets; prepare decides what to re-run.
+  reply-trigger:
+    name: Re-review after a reply
+    if: >-
+      github.event_name == 'pull_request_review_comment' &&
+      github.event.comment.in_reply_to_id &&
+      github.event.comment.user.type == 'User' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.repository.private ||
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+      PR: ${{ github.event.pull_request.number }}
+      PARENT_ID: ${{ github.event.comment.in_reply_to_id }}
+    steps:
+      - name: Dispatch a re-review when the reply is on a blocking AI finding
+        run: |
+          set -euo pipefail
+          [[ "$PARENT_ID" =~ ^[0-9]+$ ]]
+          is_blocking_finding=$(gh api "repos/${REPO}/pulls/comments/${PARENT_ID}" --jq '
+            .user.login == "gradiated-review[bot]" and .user.type == "Bot" and
+            (.body | test("!\\[P[01] Badge\\]"))')
+          if [ "$is_blocking_finding" != "true" ]; then
+            echo "Reply is not on a blocking AI finding; nothing to do."
+            exit 0
+          fi
+          echo "Dispatching a re-review of PR #$PR after a reply on a blocking finding"
+          gh workflow run "$CALLER_WORKFLOW" --repo "$REPO" --ref main -f pr="$PR" -f mode=review < /dev/null
+
   prepare:
     name: Prepare AI review
     if: >-
@@ -159,6 +206,8 @@ jobs:
       run_codex: ${{ steps.prepare.outputs.run_codex }}
       claude_review_base: ${{ steps.prepare.outputs.claude_review_base }}
       codex_review_base: ${{ steps.prepare.outputs.codex_review_base }}
+      review_context: ${{ steps.prepare.outputs.review_context }}
+      context_at: ${{ steps.prepare.outputs.context_at }}
       requested: ${{ steps.prepare.outputs.requested }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
       base_sha: ${{ steps.prepare.outputs.base_sha }}
@@ -286,6 +335,8 @@ jobs:
           INTERNAL_AI_GATEWAY_BASE_URL: ${{ vars.INTERNAL_AI_GATEWAY_BASE_URL }}
           AI_REVIEW_CLAUDE_MODEL: ${{ vars.AI_REVIEW_CLAUDE_MODEL || 'claude-opus-5-5' }}
           AI_REVIEW_CLAUDE_EFFORT: ${{ vars.AI_REVIEW_CLAUDE_EFFORT || 'high' }}
+          AI_REVIEW_CONTEXT: ${{ needs.prepare.outputs.review_context }}
+          AI_REVIEW_CONTEXT_AT: ${{ needs.prepare.outputs.context_at }}
         run: |
           python3 "$RUNNER_TEMP/review-work/ai_review.py" run-reviewer \
             --reviewer claude \
@@ -401,6 +452,8 @@ jobs:
           INTERNAL_AI_GATEWAY_BASE_URL: ${{ vars.INTERNAL_AI_GATEWAY_BASE_URL }}
           AI_REVIEW_CODEX_MODEL: ${{ vars.AI_REVIEW_CODEX_MODEL || 'gpt-6.2-sol' }}
           AI_REVIEW_CODEX_EFFORT: ${{ vars.AI_REVIEW_CODEX_EFFORT || 'high' }}
+          AI_REVIEW_CONTEXT: ${{ needs.prepare.outputs.review_context }}
+          AI_REVIEW_CONTEXT_AT: ${{ needs.prepare.outputs.context_at }}
         run: |
           python3 "$RUNNER_TEMP/review-work/ai_review.py" run-reviewer \
             --reviewer codex \

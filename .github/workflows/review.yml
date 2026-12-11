@@ -15,8 +15,10 @@
 #   review commands (`claude --bare -p "/code-review ..."` and
 #   `codex exec review --base ...`) via the tailnet Internal AI Gateway
 #   (`tag:ai-review` -> `tag:internal-ai-gateway:8317`). Each reviewer posts its
-#   findings and inline comments as `gradiated-review[bot]` immediately upon
-#   finishing without waiting for the other.
+#   findings as `gradiated-review[bot]` immediately upon finishing without
+#   waiting for the other: a thread on the finding's line if it's in the diff,
+#   else on its file if that's in the PR, else just in the summary. After its
+#   first review of a PR, a reviewer's new P2/P3 findings go in the summary only.
 # - `gate`: waits for both reviewers, updates `AI review passed`, and approves
 #   when both Claude and Codex passed with no blocking P0/P1 findings (P2/P3
 #   findings and unresolved review threads do not block approval), every
@@ -27,8 +29,9 @@
 #   Dependabot or missed same-repo PRs.
 # - Replies on AI findings arrive as `mode=review` dispatches from reply.yml.
 #   prepare then has the reviewer that raised each replied-to finding re-check
-#   just that thread and answer in it; a withdrawn or downgraded P0/P1 stops
-#   blocking. A run re-checks up to 4 threads per reviewer, blocking findings
+#   just that thread and answer in it (or, when it withdraws a finding whose
+#   thread a trusted person resolved, mark the finding instead of replying);
+#   a withdrawn or downgraded P0/P1 stops blocking. A run re-checks up to 4 threads per reviewer, blocking findings
 #   first; `follow-up` queues another run for any it left over. A reply another
 #   run already answered on the same commit isn't answered again, and a run
 #   overtaken by a push leaves its answers to the new commit's run (except on
@@ -373,6 +376,7 @@ jobs:
         if: always() && !cancelled() && needs.prepare.outputs.run_claude == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           MODEL: ${{ vars.AI_REVIEW_CLAUDE_MODEL || 'claude-opus-5-5' }}
         run: |
           [ -f "$RUNNER_TEMP/review-work/ai_review.py" ] || exit 0
@@ -521,6 +525,7 @@ jobs:
         if: always() && !cancelled() && needs.prepare.outputs.run_codex == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           MODEL: ${{ vars.AI_REVIEW_CODEX_MODEL || 'gpt-6.2-sol' }}
         run: |
           [ -f "$RUNNER_TEMP/review-work/ai_review.py" ] || exit 0

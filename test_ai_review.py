@@ -767,6 +767,11 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
             ("file_comment", "repos/Gradiated/gradiated/pulls/42/comments"),
             ("delete", "repos/Gradiated/gradiated/pulls/comments/7001"),
         ])
+        # Unless GitHub created the review despite the error: then it owns the thread.
+        landed, _ = ai_review.build_review_submission(self._placement_result(), self.PLACEMENT_DIFF, "https://x", file_threads={1: 7001})
+        landed_review = {"id": 5, "user": {"login": APP_BOT}, "state": "COMMENTED", "commit_id": HEAD, "body": landed["body"]}
+        _, writes_landed = self._post_review(self._base_fixture(fail_reviews=True, reviews=[landed_review]))
+        self.assertEqual([w["kind"] for w in writes_landed], ["file_comment"])
 
     def test_post_review_keeps_new_nits_to_the_summary_after_a_reviewers_first_review(self):
         earlier = [make_marker_review(review_id=1, reviewer="claude", commit=MID)]
@@ -832,6 +837,11 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertEqual([(w["kind"], w["endpoint"]) for w in writes_edit], [("status", f"repos/Gradiated/gradiated/statuses/{HEAD}"), ("review_edit", "repos/Gradiated/gradiated/pulls/42/reviews/9")])
         self.assertNotIn("[Unchanged line]", writes_edit[1]["body"])
         self.assertIn("[Inline bug]", writes_edit[1]["body"])
+        # A finding added to the list is news, so that posts a new comment.
+        shorter = {**gate_review, "body": writes_edit[1]["body"]}
+        _, writes_added = self._run_cmd(["evaluate-gate"], {**fixture, "reviews": [claude_review, codex_review, shorter]})
+        self.assertEqual([w["kind"] for w in writes_added], ["status", "review"])
+        self.assertIn("[Unchanged line]", writes_added[1]["body"])
 
     # --- evaluate-gate tests ---
 
@@ -1975,6 +1985,17 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
         race = {**fixture, "threads": [make_thread(newer, first_id=1000, replies=[fixed], resolved=True, resolved_by="joshsny")]}
         out_race, writes_race = run([checks[0]], race)
         self.assertEqual((out_race["replied"], writes_race), ("false", []))
+
+        # A file-level thread's root states the line it means; that's its location, not body text.
+        file_level = make_thread(
+            ai_review.format_finding_markdown("claude", make_finding("P1", "Off the diff", line=40), include_location=True, thread=True),
+            first_id=6000, replies=[fixed],
+        )
+        file_level.update(subjectType="FILE", line=None, originalLine=None)
+        pending = ai_review.pending_thread_checks(threads=[file_level], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        self.assertEqual((pending["claude"][0]["location"], pending["claude"][0]["body"]), ("app.py:40", "Details."))
+        context = ai_review.build_review_context(app_login=APP_BOT, pr_author="joshsny", threads=[file_level], reviews_raw=[], issue_comments_raw=[])
+        self.assertEqual((context["findings"][0]["location"], context["findings"][0]["body"]), ("app.py:40", "Details."))
 
         # Later reviews and re-checks see the recorded re-check, after the reply it answered.
         context = ai_review.build_review_context(

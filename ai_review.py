@@ -145,6 +145,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           path
           line
           originalLine
+          subjectType
           resolvedBy { login }
           comments(first: 50) {
             totalCount
@@ -748,6 +749,14 @@ def _thread_location(thread: dict[str, Any]) -> str:
     return f"{path}:{line}" if path and line else path
 
 
+def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] | None:
+    """Parse a finding thread's root comment. A file-level one also states the line it means."""
+    parsed = parse_rendered_finding(body, with_location=thread.get("subjectType") == "FILE")
+    if parsed and not parsed["location"]:
+        parsed["location"] = _thread_location(thread)
+    return parsed
+
+
 def build_review_context(
     *,
     app_login: str,
@@ -788,8 +797,9 @@ def build_review_context(
             "outdated": bool(thread.get("isOutdated")),
         }
         is_app = _is_app_author(author, app_slug)
-        parsed = parse_rendered_finding(first.get("body") or "", with_location=False) if is_app else None
+        parsed = _parse_thread_finding(thread, first.get("body") or "") if is_app else None
         if parsed:
+            state["location"] = parsed["location"]
             replies, _, _ = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
             commit = ((first.get("originalCommit") or {}).get("oid")) or ""
             findings.append(
@@ -1199,7 +1209,7 @@ def pending_thread_checks(
         if not nodes or not _is_app_author(nodes[0].get("author") or {}, app_slug):
             continue
         first = nodes[0]
-        parsed = parse_rendered_finding(first.get("body") or "", with_location=False)
+        parsed = _parse_thread_finding(thread, first.get("body") or "")
         finding_id = first.get("databaseId")
         if not parsed or not isinstance(finding_id, int):
             continue
@@ -1214,7 +1224,7 @@ def pending_thread_checks(
                 "severity": parsed["severity"],
                 "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
                 "body": _truncate(parsed["body"]),
-                "location": _thread_location(thread),
+                "location": parsed["location"],
                 "outdated": bool(thread.get("isOutdated")),
                 "resolved": bool(thread.get("isResolved")),
                 "resolved_trusted": bool(thread.get("resolvedByTrusted")),
@@ -2365,7 +2375,8 @@ def record_silent_recheck(
     the reply would only agree with them. The marker still tells later runs which replies were
     answered (pending_thread_checks) and that the finding was withdrawn (the gate). Editing a
     comment sends no notification. A finding holds one marker, so the comment is re-read just
-    before, and an overlapping run's newer marker is kept.
+    before and an overlapping run's newer marker is kept, unless both write at the same moment;
+    then the next run re-checks that reply once more.
     """
     seen = int(check["seen"])
     current = (gh_api(f"repos/{repo}/pulls/comments/{finding_id}", token=token) or {}).get("body") or ""
@@ -2887,14 +2898,26 @@ def cmd_post_review(args: argparse.Namespace) -> int:
                 gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, method="POST", json_body=fallback)
             else:
                 raise
-    except RuntimeError:
+    except (RuntimeError, ValueError) as exc:
+        if not file_threads:
+            raise
+        # GitHub can fail a request it carried out. The marker lists this run's new comment ids,
+        # so a review carrying it is this one.
+        try:
+            reviews_now = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
+        except (RuntimeError, ValueError):
+            reviews_now = []
+        wanted = parse_review_marker(primary["body"])
+        if any(isinstance(r, dict) and parse_review_marker(r.get("body") or "") == wanted for r in reviews_now):
+            print(f"Posting the review reported an error, but GitHub created it: {exc}", file=sys.stderr)
+            return 0
         # No review owns the file threads, so the gate wouldn't count them and a retry would post
         # them again: take them down.
         for comment_id in file_threads.values():
             try:
                 gh_api(f"repos/{repo}/pulls/comments/{comment_id}", token=token, method="DELETE")
-            except RuntimeError as exc:
-                print(f"Could not delete file comment {comment_id}: {exc}", file=sys.stderr)
+            except (RuntimeError, ValueError) as delete_exc:
+                print(f"Could not delete file comment {comment_id}: {delete_exc}", file=sys.stderr)
         raise
     return 0
 
@@ -3270,12 +3293,15 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
                 },
             )
         elif not requested and marker in state["last_gate_body"]:
-            if _gate_items(state["last_gate_body"]) == joined or state["last_gate_id"] is None:
+            listed = (_gate_items(state["last_gate_body"]) or "").splitlines()
+            if listed == items:
                 print(f"PR #{pr}: same outstanding items as the last gate comment; skipping repost.")
-            else:
-                print(f"PR #{pr}: the outstanding findings changed; updating the last gate comment.")
+                return 0
+            if set(items) <= set(listed) and state["last_gate_id"] is not None:
+                # Only cleared findings dropped off the list: no need to notify anyone.
+                print(f"PR #{pr}: some listed findings were cleared; updating the last gate comment.")
                 gh_api(f"repos/{repo}/pulls/{pr}/reviews/{state['last_gate_id']}", token=token, method="PUT", fields={"body": body})
-            return 0
+                return 0
 
         gh_api(
             f"repos/{repo}/pulls/{pr}/reviews",

@@ -84,6 +84,25 @@ elif endpoint.endswith("/reactions"):
 elif endpoint.endswith("/replies") and method == "POST":
     record("reply")
     print("{}")
+elif re.fullmatch(r"repos/[^/]+/[^/]+/pulls/comments/\d+", endpoint) and method in ("PATCH", "DELETE"):
+    record("edit" if method == "PATCH" else "delete")
+    print("{}")
+elif re.fullmatch(r"repos/[^/]+/[^/]+/pulls/comments/\d+", endpoint):
+    wanted = int(endpoint.rsplit("/", 1)[1])
+    nodes = [n for t in fixture["threads"] if isinstance(t, dict) for n in t["comments"]["nodes"]]
+    found = [c for c in fixture["comments"] if c.get("id") == wanted] + [
+        {"id": n["databaseId"], "body": n["body"]} for n in nodes if n.get("databaseId") == wanted
+    ]
+    print(json.dumps(found[0] if found else {}))
+elif re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/reviews/\d+", endpoint) and method == "PUT":
+    record("review_edit")
+    print("{}")
+elif re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/comments", endpoint) and method == "POST":
+    if fixture.get("fail_file_comments"):
+        sys.stderr.write("gh: Unprocessable Entity (HTTP 422)\n")
+        sys.exit(1)
+    record("file_comment")
+    print(json.dumps({"id": 7000 + len(json.loads(pathlib.Path("writes.json").read_text()))}))
 elif endpoint.endswith("/dismissals"):
     record("dismissal")
     print("{}")
@@ -91,6 +110,9 @@ elif endpoint.endswith("/commits"):
     commits = [{"sha": sha} for sha in fixture["commits"]]
     print(json.dumps([commits]))
 elif endpoint.endswith("/reviews") and method == "POST":
+    if fixture.get("fail_reviews"):
+        sys.stderr.write("gh: Bad Gateway (HTTP 502)\n")
+        sys.exit(1)
     if fixture.get("fail_422_inline") and json_body and json_body.get("comments"):
         sys.stderr.write("gh: Unprocessable Entity (HTTP 422)\n")
         sys.exit(1)
@@ -204,6 +226,10 @@ def make_marker_review(
         "submitted_at": submitted_at,
         "body": f"**{reviewer} review**\n\n{marker}",
     }
+
+
+def make_finding(severity: str, title: str, *, file: str = "app.py", line: int = 12, body: str = "Details.") -> dict:
+    return {"severity": severity, "raw_severity": severity, "title": title, "file": file, "start_line": line, "line": line, "body": body}
 
 
 class ParserTests(unittest.TestCase):
@@ -656,6 +682,167 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
             self.assertIn("Null deref", posted["body"])
             self.assertIn('"blocking_count":1', posted["body"])
 
+    PLACEMENT_FINDINGS = [
+        make_finding("P1", "Inline bug", line=11),
+        make_finding("P1", "Unchanged line", line=40),
+        make_finding("P3", "Inline nit", line=12),
+        make_finding("P1", "Other file", file="lib.py", line=3),
+        make_finding("P3", "Unchanged nit", line=41),
+    ]
+    PLACEMENT_DIFF = {"app.py": [[10, 11, 12]]}
+
+    def _placement_result(self) -> dict:
+        return {"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "status": "completed", "summary": "", "findings": self.PLACEMENT_FINDINGS}
+
+    def test_findings_get_a_thread_on_their_line_or_file_and_rereviews_keep_nits_to_the_summary(self):
+        diff = self.PLACEMENT_DIFF
+        # Only P0/P1 findings get a file-level thread: each one notifies on its own.
+        self.assertEqual([ai_review.wants_file_thread(f, diff) for f in self.PLACEMENT_FINDINGS], [False, True, False, False, False])
+
+        def titles(comments):
+            return [ai_review.parse_rendered_finding(c["body"], with_location=False)["title"] for c in comments]
+
+        def listed(body):
+            return [f["title"] for f in ai_review.parse_review_body_findings(body)]
+
+        # First review: the P1 on an unchanged line of app.py got a file-level thread (77).
+        primary, fallback = ai_review.build_review_submission(
+            self._placement_result(), diff, "https://example.test/runs/1", file_threads={1: 77}
+        )
+        self.assertEqual(titles(primary["comments"]), ["Inline bug", "Inline nit"])
+        self.assertIn("### Findings (outside diff hunks)", primary["body"])
+        self.assertEqual(listed(primary["body"]), ["Other file", "Unchanged nit"])
+        self.assertEqual(ai_review.parse_review_marker(primary["body"])["threads"], [77])
+        self.assertEqual(listed(fallback["body"]), ["Inline bug", "Inline nit", "Other file", "Unchanged nit"])
+        self.assertEqual(ai_review.parse_review_marker(fallback["body"])["threads"], [77])
+
+        # Re-review: P0/P1 still get threads; P2/P3 are listed in the summary only.
+        primary, fallback = ai_review.build_review_submission(
+            self._placement_result(), diff, "https://example.test/runs/1", thread_non_blocking=False, file_threads={1: 77}
+        )
+        self.assertEqual(titles(primary["comments"]), ["Inline bug"])
+        self.assertIn(ai_review.NON_BLOCKING_FINDINGS_HEADING, primary["body"])
+        self.assertEqual(listed(primary["body"]), ["Other file", "Inline nit", "Unchanged nit"])
+        self.assertEqual(listed(fallback["body"]), ["Inline bug", "Other file", "Inline nit", "Unchanged nit"])
+        self.assertIn('"blocking_count":3', primary["body"])
+
+    def _post_review(self, fixture, returncode=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = Path(tmp) / "res.json"
+            diff_path = Path(tmp) / "diff.json"
+            result_path.write_text(json.dumps(self._placement_result()))
+            diff_path.write_text(json.dumps(self.PLACEMENT_DIFF))
+            return self._run_cmd(
+                ["post-review", "--reviewer", "claude", "--head-sha", HEAD, "--model", "claude-opus-5-5",
+                 "--result", str(result_path), "--diff-lines", str(diff_path)],
+                fixture,
+                returncode=returncode,
+            )
+
+    def test_post_review_posts_file_threads_and_records_them_in_the_review(self):
+        _, writes = self._post_review(self._base_fixture())
+        self.assertEqual([w["kind"] for w in writes], ["file_comment", "review"])
+        first = writes[0]["json"]
+        self.assertEqual((first["path"], first["subject_type"], first["commit_id"]), ("app.py", "file", HEAD))
+        self.assertIn("`app.py:40`", first["body"])
+        self.assertTrue(first["body"].endswith(ai_review.FINDING_DISAGREE_FOOTER))
+        self.assertEqual(ai_review.parse_rendered_finding(first["body"], with_location=False)["title"], "Unchanged line")
+        review = writes[1]["json"]
+        self.assertEqual(ai_review.parse_review_marker(review["body"])["threads"], [7001])
+        self.assertEqual([f["title"] for f in ai_review.parse_review_body_findings(review["body"])], ["Other file", "Unchanged nit"])
+
+        # If GitHub won't take a file comment, the review summary lists the finding instead.
+        _, writes_failed = self._post_review(self._base_fixture(fail_file_comments=True))
+        self.assertEqual([w["kind"] for w in writes_failed], ["review"])
+        body = writes_failed[0]["json"]["body"]
+        self.assertNotIn("threads", ai_review.parse_review_marker(body))
+        self.assertEqual(
+            [f["title"] for f in ai_review.parse_review_body_findings(body)], ["Unchanged line", "Other file", "Unchanged nit"]
+        )
+
+        # If the review itself can't be posted, nothing owns the file thread, so it comes down
+        # (and the step fails, so the gate reports the review as failed).
+        _, writes_lost = self._post_review(self._base_fixture(fail_reviews=True), returncode=1)
+        self.assertEqual([(w["kind"], w["endpoint"]) for w in writes_lost], [
+            ("file_comment", "repos/Gradiated/gradiated/pulls/42/comments"),
+            ("delete", "repos/Gradiated/gradiated/pulls/comments/7001"),
+        ])
+        # Unless GitHub created the review despite the error: then it owns the thread.
+        landed, _ = ai_review.build_review_submission(self._placement_result(), self.PLACEMENT_DIFF, "https://x", file_threads={1: 7001})
+        landed_review = {"id": 5, "user": {"login": APP_BOT}, "state": "COMMENTED", "commit_id": HEAD, "body": landed["body"]}
+        _, writes_landed = self._post_review(self._base_fixture(fail_reviews=True, reviews=[landed_review]))
+        self.assertEqual([w["kind"] for w in writes_landed], ["file_comment"])
+
+    def test_post_review_keeps_new_nits_to_the_summary_after_a_reviewers_first_review(self):
+        earlier = [make_marker_review(review_id=1, reviewer="claude", commit=MID)]
+        _, writes = self._post_review(self._base_fixture(reviews=earlier))
+        self.assertEqual([w["kind"] for w in writes], ["file_comment", "review"])
+        self.assertEqual(ai_review.parse_rendered_finding(writes[0]["json"]["body"], with_location=False)["title"], "Unchanged line")
+        review = writes[1]["json"]
+        self.assertEqual([c["line"] for c in review["comments"]], [11])  # Not the P3 on line 12.
+        self.assertIn(ai_review.NON_BLOCKING_FINDINGS_HEADING, review["body"])
+        # Only this reviewer's completed reviews count: Codex's, a failed one or a person's don't.
+        for other in (
+            make_marker_review(review_id=1, reviewer="codex", commit=MID),
+            make_marker_review(review_id=1, reviewer="claude", commit=MID, status="failed"),
+            make_marker_review(review_id=1, reviewer="claude", commit=MID, login="joshsny"),
+        ):
+            with self.subTest(other=other["body"]):
+                _, writes_first = self._post_review(self._base_fixture(reviews=[other]))
+                self.assertEqual([c["line"] for c in writes_first[-1]["json"]["comments"]], [11, 12])
+
+    def test_gate_lists_outstanding_blockers_and_counts_file_threads_as_the_reviews(self):
+        findings = [make_finding("P1", "Inline bug", line=11), make_finding("P1", "Unchanged line", line=40)]
+        result = {**self._placement_result(), "findings": findings}
+        primary, _ = ai_review.build_review_submission(result, self.PLACEMENT_DIFF, "https://example.test/runs/1", file_threads={1: 1500})
+        claude_review = {"id": 1, "user": {"login": APP_BOT}, "state": "COMMENTED", "commit_id": HEAD, "body": primary["body"], "html_url": "https://github.test/r/1"}
+        codex_review = make_marker_review(review_id=2, reviewer="codex", commit=HEAD, model="gpt-6.2-sol")
+        comments = [
+            {"id": 1000, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD,
+             "body": primary["comments"][0]["body"], "html_url": "https://github.test/c/1000"},
+            # Posted on its own, so GitHub files it under another review (77).
+            {"id": 1500, "pull_request_review_id": 77, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD,
+             "body": ai_review.format_finding_markdown("claude", findings[1], include_location=True, thread=True), "html_url": "https://github.test/c/1500"},
+        ]
+        fixture = self._base_fixture(reviews=[claude_review, codex_review], comments=comments)
+        _, writes = self._run_cmd(["evaluate-gate"], fixture)
+        gate = writes[-1]["body"]
+        self.assertIn("  - P1 [Inline bug](https://github.test/c/1000)", gate)
+        self.assertIn("  - P1 [Unchanged line](https://github.test/c/1500)", gate)
+
+        # Resolving the file-level thread clears its finding from Claude's review...
+        resolved_file = make_thread(comments[1]["body"], first_id=1500, resolved=True, resolved_by="joshsny")
+        _, writes_one = self._run_cmd(["evaluate-gate"], {**fixture, "threads": [resolved_file]})
+        self.assertEqual(writes_one[0]["state"], "failure")
+        self.assertIn("[Inline bug]", writes_one[-1]["body"])
+        self.assertNotIn("[Unchanged line]", writes_one[-1]["body"])
+        # ...and with the inline one resolved too, nothing blocks.
+        resolved_inline = make_thread(comments[0]["body"], first_id=1000, resolved=True, resolved_by="joshsny")
+        _, writes_both = self._run_cmd(["evaluate-gate"], {**fixture, "threads": [resolved_file, resolved_inline]})
+        self.assertEqual((writes_both[0]["state"], writes_both[-1]["event"]), ("success", "APPROVE"))
+
+        # A blocker with no thread at all is listed with its location, linking to the review summary.
+        primary_body_only, _ = ai_review.build_review_submission(result, {}, "https://example.test/runs/1")
+        summary_review = {**claude_review, "body": primary_body_only["body"]}
+        _, writes_summary = self._run_cmd(["evaluate-gate"], self._base_fixture(reviews=[summary_review, codex_review]))
+        self.assertIn("  - P1 [Unchanged line](https://github.test/r/1) at `app.py:40`, in the review summary", writes_summary[-1]["body"])
+
+        # Once a gate comment lists them, clearing one of the findings edits that comment rather
+        # than posting a new one; nothing changing posts nothing.
+        gate_review = {"id": 9, "user": {"login": APP_BOT}, "state": "COMMENTED", "commit_id": HEAD, "body": gate}
+        listed = {**fixture, "reviews": [claude_review, codex_review, gate_review]}
+        _, writes_same = self._run_cmd(["evaluate-gate"], listed)
+        self.assertEqual([w["kind"] for w in writes_same], ["status"])
+        _, writes_edit = self._run_cmd(["evaluate-gate"], {**listed, "threads": [resolved_file]})
+        self.assertEqual([(w["kind"], w["endpoint"]) for w in writes_edit], [("status", f"repos/Gradiated/gradiated/statuses/{HEAD}"), ("review_edit", "repos/Gradiated/gradiated/pulls/42/reviews/9")])
+        self.assertNotIn("[Unchanged line]", writes_edit[1]["body"])
+        self.assertIn("[Inline bug]", writes_edit[1]["body"])
+        # A finding added to the list is news, so that posts a new comment.
+        shorter = {**gate_review, "body": writes_edit[1]["body"]}
+        _, writes_added = self._run_cmd(["evaluate-gate"], {**fixture, "reviews": [claude_review, codex_review, shorter]})
+        self.assertEqual([w["kind"] for w in writes_added], ["status", "review"])
+        self.assertIn("[Unchanged line]", writes_added[1]["body"])
+
     # --- evaluate-gate tests ---
 
     def test_requires_both_claude_and_codex_before_approving(self):
@@ -945,6 +1132,10 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
             for step in job.get("steps") or []:
                 if "create-github-app-token" in str(step.get("uses")):
                     self.assertNotIn("permission-contents", step["with"])
+        # Posting a review reads the reviewer's earlier ones, which needs the app's login.
+        for job, step_name in (("claude-review", "Post Claude review immediately"), ("codex-review", "Post Codex review immediately")):
+            post_step = next(s for s in jobs[job]["steps"] if s.get("name") == step_name)
+            self.assertEqual(post_step["env"]["APP_SLUG"], "${{ steps.app-token.outputs.app-slug }}")
         # Threads are resolved by the gate job, which runs no model.
         gate_steps = [s.get("name") for s in jobs["gate"]["steps"]]
         resolve_step = next(s for s in jobs["gate"]["steps"] if s.get("name") == "Resolve withdrawn findings' threads")
@@ -1005,10 +1196,6 @@ def make_thread(
         "resolvedBy": {"login": resolved_by} if resolved_by else None,
         "comments": {"nodes": nodes},
     }
-
-
-def make_finding(severity: str, title: str, *, file: str = "app.py", line: int = 12, body: str = "Details.") -> dict:
-    return {"severity": severity, "raw_severity": severity, "title": title, "file": file, "start_line": line, "line": line, "body": body}
 
 
 class ReviewContextTests(unittest.TestCase):
@@ -1729,6 +1916,96 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
         _, writes_failed = self._run_cmd(["resolve-threads"], {**fixture, "fail_thread_ids": ["PRRT_1000"]}, returncode=1)
         self.assertEqual([w["threadId"] for w in writes_failed], ["PRRT_3000"])
 
+    def test_recheck_agreeing_with_a_person_who_resolved_the_thread_posts_no_reply(self):
+        p1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
+        fixed = ("joshsny", "User", "MEMBER", "Fixed in abc1234.")
+        threads = [
+            make_thread(p1, first_id=1000, replies=[fixed], resolved=True, resolved_by="joshsny"),
+            make_thread(p1, first_id=2000, replies=[fixed]),
+            make_thread(p1, first_id=3000, replies=[fixed], resolved=True),  # The gate resolved it.
+            make_thread(p1, first_id=4000, replies=[fixed], resolved=True, resolved_by="someone"),  # No write access.
+        ]
+        fixture = self._base_fixture(threads=threads, roles={"someone": "read"})
+        base = {"original_severity": "P1", "severity": "P1", "reply": "Fixed.", "verdict": "withdraw"}
+        checks = [{**base, "finding_id": fid, "seen": fid + 1} for fid in (1000, 2000, 3000, 4000)]
+
+        def run(checks, fixture=fixture):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = Path(tmp) / "threads.json"
+                result.write_text(json.dumps({"reviewer": "claude", "model": "claude-opus-5-5", "commit": HEAD, "checks": checks}))
+                return self._run_cmd(["post-thread-replies", "--result", str(result)], fixture)
+
+        out, writes = run(checks)
+        prefix = "repos/Gradiated/gradiated/pulls"
+        self.assertEqual(
+            [(w["kind"], w["endpoint"]) for w in writes],
+            [("edit", f"{prefix}/comments/1000")] + [("reply", f"{prefix}/42/comments/{fid}/replies") for fid in (2000, 3000, 4000)],
+        )
+        self.assertEqual(out["replied"], "true")  # Recording it counts as answering, for the follow-up run.
+        edited = writes[0]["json"]["body"]
+        self.assertEqual(
+            ai_review.parse_thread_marker(edited),
+            {"commit": HEAD, "reviewer": "claude", "seen": 1001, "severity": "P1", "verdict": "withdraw"},
+        )
+        self.assertEqual(ai_review.parse_rendered_finding(edited, with_location=False), ai_review.parse_rendered_finding(p1, with_location=False))
+        # A re-check that keeps the finding still answers in the thread.
+        _, writes_kept = run([{**checks[0], "verdict": "keep"}])
+        self.assertEqual([w["kind"] for w in writes_kept], ["reply"])
+
+        # The marker on the finding then counts like a re-check reply: its reply was answered...
+        recorded = make_thread(edited, first_id=1000, replies=[fixed], resolved=True, resolved_by="joshsny")
+        pending = ai_review.pending_thread_checks(threads=[recorded], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        self.assertEqual(pending["claude"], [])
+        later = make_thread(edited, first_id=1000, replies=[fixed, ("joshsny", "User", "MEMBER", "Actually, still broken.")])
+        pending = ai_review.pending_thread_checks(threads=[later], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        self.assertEqual([c["seen"] for c in pending["claude"]], [1002])
+        # ...another run doesn't record it again...
+        rest = [{"id": 1000, "in_reply_to_id": None, "user": {"login": APP_BOT, "type": "Bot"}, "body": edited}]
+        out_again, writes_again = run([checks[0]], {**fixture, "comments": rest})
+        self.assertEqual((out_again["replied"], writes_again), ("false", []))
+        # ...unresolving it without a reply is undone...
+        reopened = make_thread(edited, first_id=1000, replies=[fixed])
+        self.assertEqual(
+            ai_review.threads_to_resolve(threads=[reopened], app_login=APP_BOT, pr_author="joshsny", repo_private=False),
+            [{"thread_id": "PRRT_1000", "finding_id": 1000}],
+        )
+        # ...and the gate counts the finding as withdrawn even while its thread is open.
+        marked = f"{self.P1_BODY}\n\n{ai_review.THREAD_MARKER_RE.search(edited).group(0)}"
+        gate_fixture = self._fixture()
+        gate_fixture["comments"][0]["body"] = marked
+        _, writes_gate = self._run_cmd(["evaluate-gate"], gate_fixture)
+        self.assertEqual((writes_gate[0]["state"], writes_gate[-1]["event"]), ("success", "APPROVE"))
+        # A marker on someone else's comment counts for nothing.
+        gate_fixture["comments"][0]["user"] = {"login": "joshsny"}
+        _, writes_forged = self._run_cmd(["evaluate-gate"], gate_fixture)
+        self.assertEqual(writes_forged[0]["state"], "failure")
+
+        # An overlapping run that recorded a newer reply's re-check first keeps its marker.
+        newer = edited.replace('"seen":1001', '"seen":1005')
+        race = {**fixture, "threads": [make_thread(newer, first_id=1000, replies=[fixed], resolved=True, resolved_by="joshsny")]}
+        out_race, writes_race = run([checks[0]], race)
+        self.assertEqual((out_race["replied"], writes_race), ("false", []))
+
+        # A file-level thread's root states the line it means; that's its location, not body text.
+        file_level = make_thread(
+            ai_review.format_finding_markdown("claude", make_finding("P1", "Off the diff", line=40), include_location=True, thread=True),
+            first_id=6000, replies=[fixed],
+        )
+        file_level.update(subjectType="FILE", line=None, originalLine=None)
+        pending = ai_review.pending_thread_checks(threads=[file_level], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        self.assertEqual((pending["claude"][0]["location"], pending["claude"][0]["body"]), ("app.py:40", "Details."))
+        context = ai_review.build_review_context(app_login=APP_BOT, pr_author="joshsny", threads=[file_level], reviews_raw=[], issue_comments_raw=[])
+        self.assertEqual((context["findings"][0]["location"], context["findings"][0]["body"]), ("app.py:40", "Details."))
+
+        # Later reviews and re-checks see the recorded re-check, after the reply it answered.
+        context = ai_review.build_review_context(
+            app_login=APP_BOT, pr_author="joshsny", threads=[later], reviews_raw=[], issue_comments_raw=[]
+        )
+        self.assertEqual(
+            [r["author"] for r in context["findings"][0]["replies"]], ["joshsny", "Claude re-check", "joshsny"]
+        )
+        self.assertIn(f"Withdrawn on `{HEAD[:7]}`", context["findings"][0]["replies"][1]["body"])
+
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, pathlib, sys
 log = pathlib.Path(__LOG__)
@@ -1904,14 +2181,14 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
     def test_claude_gets_context_via_system_prompt_file(self):
         call, result, base = self._run_reviewer("claude", self.CONTEXT)
         self.assertTrue(call["args"][call["args"].index("-p") + 1].startswith(f"/code-review {base}..."))
-        self.assertIn("Reserve `important` strictly for concrete, verified bugs", call["system_append"])
+        self.assertIn("Use `important` only when merging the change as it is would:", call["system_append"])
         self.assertIn("x is always set by load().", call["system_append"])
         self.assertIn("You are the Claude reviewer.", call["system_append"])
         self.assertEqual(result["context"], {"findings": 1, "posts": 1})
 
         fresh_call, fresh_result, _ = self._run_reviewer("claude", None)
         self.assertIn("--append-system-prompt-file", fresh_call["args"])
-        self.assertIn("Reserve `important` strictly for concrete, verified bugs", fresh_call["system_append"])
+        self.assertIn("Use `important` only when merging the change as it is would:", fresh_call["system_append"])
         self.assertNotIn("<prior_review_context>", fresh_call["system_append"])
         self.assertNotIn("context", fresh_result)
 

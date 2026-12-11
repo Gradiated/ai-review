@@ -95,7 +95,10 @@ FINDING_HEADER_RE = re.compile(
     r"^\*\*<sub><sub>!\[(P[0-3]) Badge\]\([^)\s]*\)</sub></sub> \[(Claude|Codex)\] (.+)\*\*\s*$"
 )
 FINDING_DISAGREE_FOOTER = "_If you disagree with this finding, you can resolve the thread._"
-FINDINGS_SECTION_RE = re.compile(r"^### Findings(?: \(outside diff hunks\))?[ \t]*$", re.MULTILINE)
+NON_BLOCKING_FINDINGS_HEADING = "### Non-blocking findings"
+FINDINGS_SECTION_RE = re.compile(
+    r"^### (?:Findings(?: \(outside diff hunks\))?|Non-blocking findings)[ \t]*$", re.MULTILINE
+)
 CONTEXT_TAG_RE = re.compile(r"<(/?)(prior_review_context|finding_thread|finding|reply|comment)\b", re.IGNORECASE)
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 WRITE_ROLES = ("admin", "maintain", "write")  # Repository roles that can request reviews and make decisions.
@@ -142,6 +145,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           path
           line
           originalLine
+          subjectType
           resolvedBy { login }
           comments(first: 50) {
             totalCount
@@ -539,7 +543,16 @@ def place_finding_inline(
     return None
 
 
-def format_finding_markdown(reviewer: str, finding: dict[str, Any], include_location: bool = False) -> str:
+def format_finding_markdown(
+    reviewer: str, finding: dict[str, Any], include_location: bool = False, *, thread: bool | None = None
+) -> str:
+    """Render a finding as a thread comment, or with its location for a review summary.
+
+    A file-level thread (`include_location` and `thread`) needs both: GitHub shows it on the
+    file, not the line.
+    """
+    if thread is None:
+        thread = not include_location
     label = REVIEWER_LABELS[reviewer]
     severity = finding["severity"]
     badge = BADGES.get(severity, BADGES["P1"])
@@ -558,7 +571,7 @@ def format_finding_markdown(reviewer: str, finding: dict[str, Any], include_loca
     body = (finding.get("body") or "").strip()
     if body:
         parts.append(body)
-    if not include_location:
+    if thread:
         parts.append(FINDING_DISAGREE_FOOTER)
     return "\n\n".join(parts)
 
@@ -571,6 +584,7 @@ def make_review_marker(
     status: str,
     blocking_count: int,
     finding_count: int,
+    threads: list[int] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "blocking_count": blocking_count,
@@ -580,6 +594,9 @@ def make_review_marker(
         "reviewer": reviewer,
         "status": status,
     }
+    if threads:
+        # File-level finding threads, which GitHub can only post outside the review itself.
+        payload["threads"] = list(threads)
     return f"<!-- gradiated-ai-review:v1 {json.dumps(payload, separators=(',', ':'), sort_keys=True)} -->"
 
 
@@ -615,8 +632,12 @@ def _truncate(text: str, limit: int = CONTEXT_FIELD_MAX_CHARS) -> str:
 
 
 def parse_rendered_finding(text: str, *, with_location: bool) -> dict[str, str] | None:
-    """Parse a finding rendered by `format_finding_markdown` back into its parts."""
-    lines = (text or "").strip().splitlines()
+    """Parse a finding rendered by `format_finding_markdown` back into its parts.
+
+    A finding comment can end with the marker of a re-check that answered without a reply
+    (see record_silent_recheck); it isn't part of the finding.
+    """
+    lines = THREAD_MARKER_RE.sub("", text or "").strip().splitlines()
     if not lines:
         return None
     header = FINDING_HEADER_RE.match(lines[0].strip())
@@ -644,16 +665,17 @@ def parse_rendered_finding(text: str, *, with_location: bool) -> dict[str, str] 
 
 
 def parse_review_body_findings(body: str) -> list[dict[str, str]]:
-    """Return findings listed in a reviewer summary body (those that could not be placed inline)."""
-    section_match = FINDINGS_SECTION_RE.search(body or "")
-    if not section_match:
-        return []
-    section = re.split(r"\n\nRun: ", body[section_match.end() :], maxsplit=1)[0]
+    """Return findings listed in a reviewer summary body (those without a thread)."""
+    body = body or ""
+    sections = list(FINDINGS_SECTION_RE.finditer(body))
     findings = []
-    for chunk in re.split(r"\n\n---\n\n", section):
-        parsed = parse_rendered_finding(chunk, with_location=True)
-        if parsed:
-            findings.append(parsed)
+    for i, section_match in enumerate(sections):
+        end = sections[i + 1].start() if i + 1 < len(sections) else len(body)
+        section = re.split(r"\n\nRun: ", body[section_match.end() : end], maxsplit=1)[0]
+        for chunk in re.split(r"\n\n---\n\n", section):
+            parsed = parse_rendered_finding(chunk, with_location=True)
+            if parsed:
+                findings.append(parsed)
     return findings
 
 
@@ -727,6 +749,14 @@ def _thread_location(thread: dict[str, Any]) -> str:
     return f"{path}:{line}" if path and line else path
 
 
+def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] | None:
+    """Parse a finding thread's root comment. A file-level one also states the line it means."""
+    parsed = parse_rendered_finding(body, with_location=thread.get("subjectType") == "FILE")
+    if parsed and not parsed["location"]:
+        parsed["location"] = _thread_location(thread)
+    return parsed
+
+
 def build_review_context(
     *,
     app_login: str,
@@ -767,16 +797,10 @@ def build_review_context(
             "outdated": bool(thread.get("isOutdated")),
         }
         is_app = _is_app_author(author, app_slug)
-        parsed = parse_rendered_finding(first.get("body") or "", with_location=False) if is_app else None
+        parsed = _parse_thread_finding(thread, first.get("body") or "") if is_app else None
         if parsed:
-            replies = []
-            for c in nodes[1:]:
-                if _is_app_author(c.get("author") or {}, app_slug):
-                    post = _recheck_post(c, parsed["reviewer"])
-                else:
-                    post = _graphql_post(c, pr_author, repo_private)
-                if post:
-                    replies.append(post)
+            state["location"] = parsed["location"]
+            replies, _, _ = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
             commit = ((first.get("originalCommit") or {}).get("oid")) or ""
             findings.append(
                 {
@@ -796,7 +820,7 @@ def build_review_context(
         if posts:
             discussions.append({**state, "comments": posts[-CONTEXT_MAX_THREAD_POSTS:]})
 
-    # Findings outside diff hunks only appear in review summaries; keep the latest copy of each.
+    # Findings without a thread only appear in review summaries; keep the latest copy of each.
     summary_findings: dict[tuple[str, ...], dict[str, Any]] = {}
     for rev in reviews_raw:
         if (rev.get("user") or {}).get("login") != app_login:
@@ -1123,6 +1147,46 @@ def _recheck_post(comment: dict[str, Any], reviewer_label: str) -> dict[str, str
     }
 
 
+def _thread_posts(
+    nodes: list[dict[str, Any]], reviewer_label: str, app_slug: str, pr_author: str, repo_private: bool
+) -> tuple[list[dict[str, str]], int, int]:
+    """A finding thread's discussion: (posts, newest re-checked reply id, newest trusted reply id).
+
+    Posts are trusted human replies and the app's re-checks, including one recorded on the
+    finding itself without a reply (see record_silent_recheck), placed after the reply it answered.
+    """
+    silent = parse_thread_marker(nodes[0].get("body") or "") if nodes else None
+    seen = silent["seen"] if silent else 0
+    latest_human = 0
+    posts: list[dict[str, str]] = []
+    silent_post = None
+    if silent:
+        outcome = "Withdrawn" if silent["verdict"] == "withdraw" else f"Still stands ({silent['severity']})"
+        silent_post = {
+            "author": f"{reviewer_label} re-check",
+            "role": "AI reviewer",
+            "body": f"{outcome} on `{str(silent.get('commit') or '')[:7]}`, recorded without a reply as the thread was resolved.",
+        }
+    for comment in nodes[1:]:
+        if silent_post and int(comment.get("databaseId") or 0) > silent["seen"]:
+            posts.append(silent_post)
+            silent_post = None
+        if _is_app_author(comment.get("author") or {}, app_slug):
+            marker = parse_thread_marker(comment.get("body") or "")
+            post = _recheck_post(comment, reviewer_label)
+            if marker and post:
+                seen = max(seen, marker["seen"])
+                posts.append(post)
+            continue
+        post = _graphql_post(comment, pr_author, repo_private)
+        if post:
+            posts.append(post)
+            latest_human = max(latest_human, int(comment.get("databaseId") or 0))
+    if silent_post:
+        posts.append(silent_post)
+    return posts, seen, latest_human
+
+
 def pending_thread_checks(
     *,
     threads: list[dict[str, Any]],
@@ -1145,25 +1209,11 @@ def pending_thread_checks(
         if not nodes or not _is_app_author(nodes[0].get("author") or {}, app_slug):
             continue
         first = nodes[0]
-        parsed = parse_rendered_finding(first.get("body") or "", with_location=False)
+        parsed = _parse_thread_finding(thread, first.get("body") or "")
         finding_id = first.get("databaseId")
         if not parsed or not isinstance(finding_id, int):
             continue
-        seen = 0
-        latest_human = 0
-        posts: list[dict[str, str]] = []
-        for comment in nodes[1:]:
-            if _is_app_author(comment.get("author") or {}, app_slug):
-                marker = parse_thread_marker(comment.get("body") or "")
-                post = _recheck_post(comment, parsed["reviewer"])
-                if marker and post:
-                    seen = max(seen, marker["seen"])
-                    posts.append(post)
-                continue
-            post = _graphql_post(comment, pr_author, repo_private)
-            if post:
-                posts.append(post)
-                latest_human = max(latest_human, int(comment.get("databaseId") or 0))
+        posts, seen, latest_human = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
         if latest_human <= seen:
             continue
         # resolvedBy is a User, so it's null when the gate (an app) resolved the thread.
@@ -1174,7 +1224,7 @@ def pending_thread_checks(
                 "severity": parsed["severity"],
                 "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
                 "body": _truncate(parsed["body"]),
-                "location": _thread_location(thread),
+                "location": parsed["location"],
                 "outdated": bool(thread.get("isOutdated")),
                 "resolved": bool(thread.get("isResolved")),
                 "resolved_trusted": bool(thread.get("resolvedByTrusted")),
@@ -1219,6 +1269,9 @@ def threads_to_resolve(
         if not isinstance(finding_id, int) or not parse_rendered_finding(nodes[0].get("body") or "", with_location=False):
             continue
         latest: tuple[int, int, str] | None = None  # (seen, comment id, verdict)
+        silent = parse_thread_marker(nodes[0].get("body") or "")  # A re-check that answered without a reply.
+        if silent:
+            latest = (silent["seen"], finding_id, silent["verdict"])
         latest_human = 0
         for comment in nodes[1:]:
             comment_id = comment.get("databaseId")
@@ -1992,14 +2045,20 @@ def _codex_common_args(*, model: str, effort: str, gateway_url: str) -> list[str
     ]
 
 
-# Calibration appended to Claude's system prompt so offline/speculative checks
-# don't become blocking P1 (`important`) findings.
+# Calibration appended to Claude's system prompt. `/code-review` has no level for a real
+# but minor bug, and `important` blocks merging, so it sets the bar for blocking.
 CLAUDE_SEVERITY_GUIDANCE = """\
 # Severity calibration
 
 Your `important` findings block merging as P1; `pre_existing` maps to P2 (non-blocking) and `nit` maps to P3 (non-blocking).
 
-- Reserve `important` strictly for concrete, verified bugs, security vulnerabilities, data loss, or broken behavior that you can directly demonstrate from the diff and code in this repository.
+- Use `important` only when merging the change as it is would:
+  - break a page, feature or flow people use: an error, a crash, a wrong result, or content that is missing or can't be used (including by keyboard or screen reader);
+  - open a security vulnerability, or lose or corrupt data;
+  - break the build, the tests or a deploy.
+  You must be able to show it from the diff and the code in this repository.
+- Report a real problem below that bar as a `nit`. That includes visual polish (size, spacing, alignment, how it looks at one screen width, a flash before the page loads), wording and copy, decorative animation, scroll offsets, dead code and stale comments.
+- Anything you would want someone to confirm was intended is a `nit`, never `important`.
 - Do NOT emit `important` findings for speculative risks, hypothetical failures in external or upstream repositories, tags, or packages you cannot inspect offline (such as bumped GitHub Action or reusable workflow SHAs), or "please verify / check that X" reminders.
 - If an external reference cannot be verified from this checkout, note it briefly in your review summary or at most as a `nit` — never as `important`.
 - Do not raise hypothetical edge cases or style/policy preferences as `important`. When in doubt between `important` and `nit`, choose `nit` or omit the finding.
@@ -2283,7 +2342,8 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
 def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dict[int, list[tuple[str, int]]]:
     """The (commit, `seen` comment id) of each re-check the app posted, by finding comment id.
 
-    Best effort: with no app slug, or if the comments can't be read, nothing counts as answered.
+    That's each reply with a marker, and each finding marked by a re-check that answered without
+    one. Best effort: with no app slug, or if the comments can't be read, nothing counts as answered.
     """
     if not app_slug:
         return {}
@@ -2297,13 +2357,36 @@ def answered_thread_checks(repo: str, pr: str, token: str, app_slug: str) -> dic
         if not isinstance(comment, dict):
             continue
         user = comment.get("user") or {}
-        parent = comment.get("in_reply_to_id")
+        parent = comment.get("in_reply_to_id") if comment.get("in_reply_to_id") is not None else comment.get("id")
         if not isinstance(parent, int) or not _is_app_author({"__typename": user.get("type"), "login": user.get("login")}, app_slug):
             continue
         marker = parse_thread_marker(comment.get("body") or "")
         if marker:
             answered.setdefault(parent, []).append((str(marker.get("commit") or ""), marker["seen"]))
     return answered
+
+
+def record_silent_recheck(
+    *, repo: str, token: str, finding_id: int, reviewer: str, commit: str, check: dict[str, Any]
+) -> bool:
+    """Record a re-check on the finding comment itself instead of replying; False if one is newer.
+
+    Used when the re-check withdrew a finding whose thread a trusted person already resolved:
+    the reply would only agree with them. The marker still tells later runs which replies were
+    answered (pending_thread_checks) and that the finding was withdrawn (the gate). Editing a
+    comment sends no notification. A finding holds one marker, so the comment is re-read just
+    before and an overlapping run's newer marker is kept, unless both write at the same moment;
+    then the next run re-checks that reply once more.
+    """
+    seen = int(check["seen"])
+    current = (gh_api(f"repos/{repo}/pulls/comments/{finding_id}", token=token) or {}).get("body") or ""
+    existing = parse_thread_marker(current)
+    if existing and (existing["seen"] > seen or (existing["seen"] == seen and existing.get("commit") == commit)):
+        return False
+    marker = make_thread_marker(reviewer=reviewer, commit=commit, verdict=check["verdict"], severity=check["severity"], seen=seen)
+    body = f"{_strip_thread_marker(current)}\n\n{marker}"
+    gh_api(f"repos/{repo}/pulls/comments/{finding_id}", token=token, method="PATCH", json_body={"body": body})
+    return True
 
 
 def cmd_post_thread_replies(args: argparse.Namespace) -> int:
@@ -2334,6 +2417,13 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         write_github_outputs({"replied": "false"})
         return 0
     answered = answered_thread_checks(repo, pr, token, os.environ.get("APP_SLUG", ""))
+    # A thread someone trusted resolved needs no answer when the re-check agrees with them.
+    resolved_by_person: set[int] = set()
+    try:
+        threads = fetch_review_threads(repo, pr, token)
+        resolved_by_person = trusted_resolved_comment_ids(repo=repo, token=token, pr_data=pr_data, threads=threads)
+    except (RuntimeError, ValueError) as exc:
+        print(f"Could not read the review threads, so every re-check is answered with a reply: {exc}", file=sys.stderr)
     failures = 0
     posted = 0
     for check in data.get("checks") or []:
@@ -2350,6 +2440,17 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         if any(s > seen or (s == seen and c == commit) for c, s in answered.get(finding_id, [])):
             print(f"Finding {finding_id}'s replies were already re-checked by another run; not answering again.")
             continue
+        if finding_id in resolved_by_person and check["verdict"] == "withdraw":
+            try:
+                if record_silent_recheck(repo=repo, token=token, finding_id=finding_id, reviewer=reviewer, commit=commit, check=check):
+                    posted += 1
+                    print(f"Finding {finding_id} was withdrawn on a thread a person resolved; recorded without a reply.")
+                else:
+                    print(f"Finding {finding_id}'s replies were already re-checked by another run; not recording again.")
+            except (RuntimeError, ValueError) as exc:
+                failures += 1
+                print(f"Could not record the re-check of finding {finding_id}: {exc}", file=sys.stderr)
+            continue
         body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=commit, check=check)
         try:
             gh_api(
@@ -2363,8 +2464,9 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
     # The gate job resolves withdrawn findings' threads, from a fresh read on every pass, so it retries.
-    # A follow-up run for threads this run left over is queued only after it posted an answer, so
-    # it can't loop, even on a thread too long for prepare to see the other run's answer.
+    # A follow-up run for threads this run left over is queued only after it answered something
+    # (with a reply or a marker), so it can't loop, even on a thread too long for prepare to see
+    # the other run's answer.
     write_github_outputs({"replied": "true" if posted else "false"})
     return 1 if failures else 0
 
@@ -2574,18 +2676,60 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
     return 0
 
 
+def reviewed_before(reviews_raw: list[dict[str, Any]], app_login: str, reviewer: str) -> bool:
+    """Whether `reviewer` already completed a review of this PR, on any commit."""
+    for rev in reviews_raw:
+        if (rev.get("user") or {}).get("login") != app_login:
+            continue
+        marker = parse_review_marker(rev.get("body") or "")
+        if marker and marker["reviewer"] == reviewer and marker.get("status") == "completed":
+            return True
+    return False
+
+
+def _gets_thread(finding: dict[str, Any], thread_non_blocking: bool) -> bool:
+    # After a reviewer's first review, its new P2/P3 findings go in its review summary: they
+    # never block, and threads on them kept authors going round fixing nits in every fix.
+    return thread_non_blocking or finding.get("severity") in BLOCKING_SEVERITIES
+
+
+def wants_file_thread(finding: dict[str, Any], diff_hunks: dict[str, list[list[int]]]) -> bool:
+    """A P0/P1 finding whose line isn't in the diff, on a file that is, gets a file-level thread.
+
+    Without one it's only in the review summary, where it's easy to miss and can't be replied
+    to or resolved. GitHub posts each such thread on its own, with its own notification, so
+    P2/P3 findings, which don't need an answer, stay in the summary.
+    """
+    file_path = finding.get("file") or ""
+    return (
+        finding.get("severity") in BLOCKING_SEVERITIES
+        and bool(file_path)
+        and file_path in diff_hunks
+        and place_finding_inline(finding, diff_hunks) is None
+    )
+
+
 def build_review_submission(
     result: dict[str, Any],
     diff_hunks: dict[str, list[list[int]]],
     run_url: str,
+    *,
+    thread_non_blocking: bool = True,
+    file_threads: dict[int, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build (primary_payload, fallback_body_only_payload) for GitHub's create-review API."""
+    """Build (primary_payload, fallback_body_only_payload) for GitHub's create-review API.
+
+    `file_threads` maps a finding's position in `result["findings"]` to the file-level thread
+    already posted for it; the review's marker records those threads as its own. With
+    `thread_non_blocking` off (a re-review), P2/P3 findings are listed in the summary only.
+    """
     reviewer = result["reviewer"]
     label = REVIEWER_LABELS[reviewer]
     model = result["model"]
     commit = result["commit"]
     status = result["status"]
     findings: list[dict[str, Any]] = result.get("findings") or []
+    file_threads = dict(file_threads or {})
     blocking_count = sum(1 for f in findings if f["severity"] in BLOCKING_SEVERITIES)
     marker = make_review_marker(
         reviewer=reviewer,
@@ -2594,6 +2738,7 @@ def build_review_submission(
         status=status,
         blocking_count=blocking_count,
         finding_count=len(findings),
+        threads=sorted(file_threads.values()),
     )
 
     if status != "completed":
@@ -2610,15 +2755,23 @@ def build_review_submission(
         return payload, payload
 
     inline_comments: list[dict[str, Any]] = []
-    body_findings: list[dict[str, Any]] = []
-    for finding in findings:
+    unthreaded: list[dict[str, Any]] = []  # No line or file in the diff to put a thread on.
+    summary_only: list[dict[str, Any]] = []  # P2/P3 on a re-review.
+    for position, finding in enumerate(findings):
+        if position in file_threads:
+            continue
+        if not _gets_thread(finding, thread_non_blocking):
+            summary_only.append(finding)
+            continue
         placement = place_finding_inline(finding, diff_hunks)
         if placement is not None:
             inline_comments.append({**placement, "body": format_finding_markdown(reviewer, finding)})
         else:
-            body_findings.append(finding)
+            unthreaded.append(finding)
+    # GitHub rejected the inline placement: every finding without a file-level thread goes in the body.
+    fallback_findings = [f for p, f in enumerate(findings) if p not in file_threads and _gets_thread(f, thread_non_blocking)]
 
-    def compose_body(extra_findings: list[dict[str, Any]]) -> str:
+    def compose_body(sections: list[tuple[str, list[dict[str, Any]]]]) -> str:
         non_blocking = len(findings) - blocking_count
         review_base = str(result.get("review_base") or "")
         scope = (
@@ -2633,34 +2786,34 @@ def build_review_submission(
                 f"**{label} Review (`{model}`):** Found {len(findings)} issue(s) on {scope} "
                 f"({blocking_count} blocking P0/P1, {non_blocking} non-blocking P2/P3)."
             )
-        sections = [header]
+        parts = [header]
         context_stats = result.get("context") or {}
         if context_stats.get("findings") or context_stats.get("posts"):
-            sections.append(
+            parts.append(
                 f"_Took {context_stats.get('findings', 0)} earlier finding(s) and "
                 f"{context_stats.get('posts', 0)} post(s) from the PR author and collaborators into account._"
             )
         summary = (result.get("summary") or "").strip()
         if summary:
-            sections.append(summary)
-        if extra_findings:
-            heading = (
-                "### Findings (outside diff hunks)"
-                if len(extra_findings) < len(findings)
-                else "### Findings"
-            )
-            rendered = [
-                format_finding_markdown(reviewer, f, include_location=True) for f in extra_findings
-            ]
-            sections.append(heading + "\n\n" + "\n\n---\n\n".join(rendered))
-        sections.append(f"Run: {run_url}")
-        sections.append(marker)
-        return "\n\n".join(sections)
+            parts.append(summary)
+        for heading, listed in sections:
+            if listed:
+                rendered = [format_finding_markdown(reviewer, f, include_location=True) for f in listed]
+                parts.append(heading + "\n\n" + "\n\n---\n\n".join(rendered))
+        parts.append(f"Run: {run_url}")
+        parts.append(marker)
+        return "\n\n".join(parts)
 
+    non_blocking_section = (NON_BLOCKING_FINDINGS_HEADING, summary_only)
     primary: dict[str, Any] = {
         "commit_id": commit,
         "event": "COMMENT",
-        "body": compose_body(body_findings),
+        "body": compose_body(
+            [
+                ("### Findings" if len(unthreaded) == len(findings) else "### Findings (outside diff hunks)", unthreaded),
+                non_blocking_section,
+            ]
+        ),
     }
     if inline_comments:
         primary["comments"] = inline_comments
@@ -2668,7 +2821,7 @@ def build_review_submission(
     fallback: dict[str, Any] = {
         "commit_id": commit,
         "event": "COMMENT",
-        "body": compose_body(findings),
+        "body": compose_body([("### Findings", fallback_findings), non_blocking_section]),
     }
     return primary, fallback
 
@@ -2696,16 +2849,76 @@ def cmd_post_review(args: argparse.Namespace) -> int:
         result = json.loads(result_path.read_text(encoding="utf-8"))
 
     diff_hunks = json.loads(diff_path.read_text(encoding="utf-8")) if diff_path.exists() else {}
-    primary, fallback = build_review_submission(result, diff_hunks, run_url)
+    findings = (result.get("findings") or []) if result.get("status") == "completed" else []
+    reviewer = result.get("reviewer") or args.reviewer
+    app_slug = os.environ.get("APP_SLUG", "")
+    thread_non_blocking = True
+    if findings and app_slug:
+        try:
+            reviews_raw = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
+            thread_non_blocking = not reviewed_before(reviews_raw, f"{app_slug}[bot]", reviewer)
+        except (RuntimeError, ValueError) as exc:
+            print(f"Could not read earlier reviews, so every finding gets a thread: {exc}", file=sys.stderr)
+
+    # GitHub's create-review call can't take file-level comments, so they're posted first and
+    # the review's marker records them as its own threads.
+    file_threads: dict[int, int] = {}
+    for position, finding in enumerate(findings):
+        if not wants_file_thread(finding, diff_hunks):
+            continue
+        try:
+            posted = gh_api(
+                f"repos/{repo}/pulls/{pr}/comments",
+                token=token,
+                method="POST",
+                json_body={
+                    "body": format_finding_markdown(reviewer, finding, include_location=True, thread=True),
+                    "commit_id": result["commit"],
+                    "path": finding["file"],
+                    "subject_type": "file",
+                },
+            )
+            comment_id = (posted or {}).get("id")
+            if not isinstance(comment_id, int):
+                raise RuntimeError("GitHub returned no comment id")
+            file_threads[position] = comment_id
+        except (RuntimeError, ValueError) as exc:
+            print(f"Could not post a file comment for {finding['file']}, so the review summary lists it: {exc}", file=sys.stderr)
+
+    primary, fallback = build_review_submission(
+        result, diff_hunks, run_url, thread_non_blocking=thread_non_blocking, file_threads=file_threads
+    )
 
     try:
-        gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, method="POST", json_body=primary)
-    except RuntimeError as exc:
-        if "422" in str(exc) and primary.get("comments"):
-            print(f"GitHub rejected inline comment placement (422); retrying with body-only findings: {exc}", file=sys.stderr)
-            gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, method="POST", json_body=fallback)
-        else:
+        try:
+            gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, method="POST", json_body=primary)
+        except RuntimeError as exc:
+            if "422" in str(exc) and primary.get("comments"):
+                print(f"GitHub rejected inline comment placement (422); retrying with body-only findings: {exc}", file=sys.stderr)
+                gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, method="POST", json_body=fallback)
+            else:
+                raise
+    except (RuntimeError, ValueError) as exc:
+        if not file_threads:
             raise
+        # GitHub can fail a request it carried out. The marker lists this run's new comment ids,
+        # so a review carrying it is this one.
+        try:
+            reviews_now = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
+        except (RuntimeError, ValueError):
+            reviews_now = []
+        wanted = parse_review_marker(primary["body"])
+        if any(isinstance(r, dict) and parse_review_marker(r.get("body") or "") == wanted for r in reviews_now):
+            print(f"Posting the review reported an error, but GitHub created it: {exc}", file=sys.stderr)
+            return 0
+        # No review owns the file threads, so the gate wouldn't count them and a retry would post
+        # them again: take them down.
+        for comment_id in file_threads.values():
+            try:
+                gh_api(f"repos/{repo}/pulls/comments/{comment_id}", token=token, method="DELETE")
+            except (RuntimeError, ValueError) as delete_exc:
+                print(f"Could not delete file comment {comment_id}: {delete_exc}", file=sys.stderr)
+        raise
     return 0
 
 
@@ -2719,9 +2932,16 @@ def normalize_inline_comments(comments_raw: list[dict[str, Any]]) -> list[dict[s
             "reply": c.get("in_reply_to_id"),
             "commit": c.get("original_commit_id"),
             "body": c.get("body") or "",
+            "url": c.get("html_url") or "",
         }
         for c in comments_raw
     ]
+
+
+def _finding_line(severity: str, title: str, url: str, note: str = "") -> str:
+    text = re.sub(r"([\[\]\\])", r"\\\1", _truncate(title, 120))
+    line = f"  - {severity} [{text}]({url})" if url else f"  - {severity} {text}"
+    return f"{line} {note}" if note else line
 
 
 def evaluate_pr_state(
@@ -2742,6 +2962,20 @@ def evaluate_pr_state(
     def idx(sha: str) -> int:
         return commit_index.get(sha, missing_idx)
 
+    # A file-level finding thread is posted on its own, so GitHub files it under another review;
+    # the reviewer's review lists it in its marker.
+    thread_owner: dict[Any, Any] = {}
+    for rev in reviews:
+        if rev.get("login") != app_login:
+            continue
+        marker = parse_review_marker(rev.get("body") or "")
+        for comment_id in (marker or {}).get("threads") or []:
+            if isinstance(comment_id, int) and not isinstance(comment_id, bool):
+                thread_owner[comment_id] = rev.get("id")
+
+    def owner(c: dict[str, Any]) -> Any:
+        return thread_owner.get(c.get("id"), c.get("review"))
+
     # Map review_id -> count of blocking inline comments authored by the app,
     # and carry forward any legacy chatgpt-codex-connector[bot] P0/P1 blockers during cutover.
     inline_blocking_by_review: dict[Any, int] = {}
@@ -2750,7 +2984,7 @@ def evaluate_pr_state(
         if c.get("reply") is not None or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
             continue
         if c.get("login") == app_login:
-            rid = c.get("review")
+            rid = owner(c)
             inline_blocking_by_review[rid] = inline_blocking_by_review.get(rid, 0) + 1
         elif c.get("login") == LEGACY_CODEX_BOT and c.get("commit"):
             if c.get("id") not in resolved_ids:
@@ -2761,16 +2995,19 @@ def evaluate_pr_state(
     #    answered the newest reply wins (ties: the later one), as in threads_to_resolve, so a
     #    stale one from an overlapping run can't override it; or
     # 2. Its review thread was resolved by a trusted person (collaborator / private-repo member).
+    # A re-check is a reply, or a marker on the finding itself when it answered without one.
     latest_recheck: dict[Any, dict[str, Any]] = {}
     recheck_order: dict[Any, tuple[int, int]] = {}
     for c in inline_comments:
-        if c.get("reply") is not None and c.get("login") == app_login:
+        if c.get("login") == app_login:
+            target = c["reply"] if c.get("reply") is not None else c.get("id")
             recheck = parse_thread_marker(c.get("body") or "")
             order = (recheck["seen"], int(c.get("id") or 0)) if recheck else None
-            if order and order >= recheck_order.get(c["reply"], (0, 0)):
-                latest_recheck[c["reply"]] = recheck
-                recheck_order[c["reply"]] = order
+            if order and target is not None and order >= recheck_order.get(target, (0, 0)):
+                latest_recheck[target] = recheck
+                recheck_order[target] = order
     cleared_by_review: dict[Any, int] = {}
+    cleared_ids: set[Any] = set()
     for c in inline_comments:
         if c.get("reply") is not None or c.get("login") != app_login or c.get("id") is None:
             continue
@@ -2781,8 +3018,26 @@ def evaluate_pr_state(
             recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
         )
         if recheck_cleared or c["id"] in resolved_ids:
-            rid = c.get("review")
+            rid = owner(c)
             cleared_by_review[rid] = cleared_by_review.get(rid, 0) + 1
+            cleared_ids.add(c["id"])
+
+    def outstanding(review: dict[str, Any]) -> list[str]:
+        """The blocking findings of `review` nothing has cleared, linked, for the gate comment."""
+        lines = []
+        for c in inline_comments:
+            if c.get("reply") is not None or c.get("login") != app_login or owner(c) != review.get("id"):
+                continue
+            if c.get("id") in cleared_ids or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
+                continue
+            parsed = parse_rendered_finding(c.get("body") or "", with_location=False)
+            if parsed:
+                lines.append(_finding_line(parsed["severity"], parsed["title"], c.get("url") or ""))
+        for parsed in parse_review_body_findings(review.get("body") or ""):
+            if parsed["severity"] in BLOCKING_SEVERITIES:
+                note = f"at `{parsed['location']}`, in the review summary" if parsed["location"] else "in the review summary"
+                lines.append(_finding_line(parsed["severity"], parsed["title"], review.get("html_url") or "", note))
+        return lines
 
     # Reviews are ordered by (commit recency, position in the chronological review list), so a
     # later clean review of the same commit (a re-review after replies) clears an earlier block.
@@ -2793,13 +3048,13 @@ def evaluate_pr_state(
         return (-idx(sha), position)
 
     passing: dict[str, tuple[tuple[int, int], str, str, bool] | None] = {r: None for r in REVIEWERS}
-    blocking: dict[str, tuple[tuple[int, int], str] | None] = {r: None for r in REVIEWERS}
+    blocking: dict[str, tuple[tuple[int, int], str, dict[str, Any] | None] | None] = {r: None for r in REVIEWERS}
     latest_head_status: dict[str, str | None] = {r: None for r in REVIEWERS}
 
     for sha in legacy_codex_blocking_commits:
         key = order(sha, legacy_position)
         if blocking["codex"] is None or key > blocking["codex"][0]:
-            blocking["codex"] = (key, sha)
+            blocking["codex"] = (key, sha, None)
 
     for position, rev in enumerate(reviews):
         if rev.get("login") != app_login:
@@ -2826,7 +3081,7 @@ def evaluate_pr_state(
         elif effective_blocking > 0:
             prev_blk = blocking[reviewer]
             if prev_blk is None or key > prev_blk[0]:
-                blocking[reviewer] = (key, commit)
+                blocking[reviewer] = (key, commit, rev)
 
     passing_commit = {r: (passing[r][1] if passing[r] else None) for r in REVIEWERS}
     passing_model = {r: (passing[r][2] if passing[r] else "") for r in REVIEWERS}
@@ -2870,6 +3125,9 @@ def evaluate_pr_state(
                     f"reply on the finding to explain why it is not a problem or to accept the risk, or resolve the thread if you disagree "
                     f"(then comment `@gradiated-review` to re-check immediately, or `/rereview` to request a full re-review)."
                 )
+                blocking_review = blocking[r][2] if blocking[r] else None
+                if blocking_review:
+                    items.extend(outstanding(blocking_review))
 
     both_passed = all(
         passing_commit[r] is not None and fix_reviewed[r] and not failed_on_head[r]
@@ -2900,9 +3158,11 @@ def evaluate_pr_state(
             approval_id = rev.get("id") if rev.get("state") == "APPROVED" else None
 
     last_gate_body = ""
+    last_gate_id = None
     for rev in reviews:
         if rev.get("login") == app_login and GATE_STATE_PREFIX in (rev.get("body") or ""):
             last_gate_body = rev.get("body") or ""
+            last_gate_id = rev.get("id")
 
     return {
         "passing_commit": passing_commit,
@@ -2917,7 +3177,17 @@ def evaluate_pr_state(
         "status_description": status_desc[:140],
         "approval_id": approval_id,
         "last_gate_body": last_gate_body,
+        "last_gate_id": last_gate_id,
     }
+
+
+GATE_ITEMS_RE = re.compile(r"\A\*\*Not approved yet\.\*\* Outstanding:\n\n(.*?)\n\nI re-run reviews", re.DOTALL)
+
+
+def _gate_items(body: str) -> str | None:
+    """The outstanding items listed in a "Not approved yet" gate comment."""
+    match = GATE_ITEMS_RE.match(body or "")
+    return match.group(1) if match else None
 
 
 def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
@@ -2953,6 +3223,7 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
             "state": r.get("state"),
             "commit_id": r.get("commit_id"),
             "body": r.get("body") or "",
+            "html_url": r.get("html_url") or "",
         }
         for r in reviews_raw
     ]
@@ -2994,22 +3265,11 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
     if items:
         joined = "\n".join(items)
         print(f"PR #{pr}: not approving:\n{joined}")
-        digest = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+        # The digest covers the top-level items only, so clearing one of several listed findings
+        # edits the last comment instead of posting (and notifying about) a new one.
+        headline = "\n".join(item for item in items if item.startswith("- "))
+        digest = hashlib.sha256(headline.encode("utf-8")).hexdigest()[:16]
         marker = f"{GATE_STATE_PREFIX}{digest} -->"
-        if approval_id is not None:
-            gh_api(
-                f"repos/{repo}/pulls/{pr}/reviews/{approval_id}/dismissals",
-                token=token,
-                method="PUT",
-                fields={
-                    "event": "DISMISS",
-                    "message": "New outstanding review items; see the next gradiated-review comment.",
-                },
-            )
-        elif not requested and marker in state["last_gate_body"]:
-            print(f"PR #{pr}: same outstanding items as the last gate comment; skipping repost.")
-            return 0
-
         body = "\n".join(
             [
                 "**Not approved yet.** Outstanding:",
@@ -3022,6 +3282,27 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
                 marker,
             ]
         )
+        if approval_id is not None:
+            gh_api(
+                f"repos/{repo}/pulls/{pr}/reviews/{approval_id}/dismissals",
+                token=token,
+                method="PUT",
+                fields={
+                    "event": "DISMISS",
+                    "message": "New outstanding review items; see the next gradiated-review comment.",
+                },
+            )
+        elif not requested and marker in state["last_gate_body"]:
+            listed = (_gate_items(state["last_gate_body"]) or "").splitlines()
+            if listed == items:
+                print(f"PR #{pr}: same outstanding items as the last gate comment; skipping repost.")
+                return 0
+            if set(items) <= set(listed) and state["last_gate_id"] is not None:
+                # Only cleared findings dropped off the list: no need to notify anyone.
+                print(f"PR #{pr}: some listed findings were cleared; updating the last gate comment.")
+                gh_api(f"repos/{repo}/pulls/{pr}/reviews/{state['last_gate_id']}", token=token, method="PUT", fields={"body": body})
+                return 0
+
         gh_api(
             f"repos/{repo}/pulls/{pr}/reviews",
             token=token,

@@ -17,8 +17,9 @@
 #   (`tag:ai-review` -> `tag:internal-ai-gateway:8317`). Each reviewer posts its
 #   findings as `gradiated-review[bot]` immediately upon finishing without
 #   waiting for the other: a thread on the finding's line if it's in the diff,
-#   else on its file if that's in the PR, else just in the summary. After its
-#   first review of a PR, a reviewer's new P2/P3 findings go in the summary only.
+#   else (for a P0/P1) on its file if that's in the PR, else just in the
+#   summary. After its first review of a PR, a reviewer's new P2/P3 findings go
+#   in the summary only.
 # - `gate`: waits for both reviewers, updates `AI review passed`, and approves
 #   when both Claude and Codex passed with no blocking P0/P1 findings (P2/P3
 #   findings and unresolved review threads do not block approval), every

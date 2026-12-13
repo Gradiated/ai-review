@@ -36,6 +36,7 @@ BADGES = {
     "P1": "![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)",
     "P2": "![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)",
     "P3": "![P3 Badge](https://img.shields.io/badge/P3-lightgrey?style=flat)",
+    "P4": "![P4 Badge](https://img.shields.io/badge/P4-lightblue?style=flat)",
 }
 
 CLAUDE_SEVERITY_MAP = {
@@ -57,6 +58,7 @@ CLAUDE_SEVERITY_MAP = {
     "minor": "P3",
     "info": "P3",
     "style": "P3",
+    "p4": "P4",
 }
 
 CODEX_BULLET_RE = re.compile(
@@ -92,7 +94,7 @@ HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 # Review context: PR description and discussion from trusted humans, plus earlier AI findings and their threads.
 FINDING_HEADER_RE = re.compile(
-    r"^\*\*<sub><sub>!\[(P[0-3]) Badge\]\([^)\s]*\)</sub></sub> \[(Claude|Codex)\] (.+)\*\*\s*$"
+    r"^\*\*<sub><sub>!\[(P[0-4]) Badge\]\([^)\s]*\)</sub></sub> \[(Claude|Codex)\] (.+)\*\*\s*$"
 )
 FINDING_DISAGREE_FOOTER = "_If you disagree with this finding, you can resolve the thread._"
 NON_BLOCKING_FINDINGS_HEADING = "### Non-blocking findings"
@@ -122,6 +124,7 @@ THREAD_MARKER_RE = re.compile(r"<!-- gradiated-ai-thread:v1 (\{.*?\}) -->")
 THREAD_VERDICTS = ("withdraw", "keep")
 THREAD_CHECKS_MAX_PER_REVIEWER = 4
 THREAD_CHECKS_MAX_CHARS = 40000  # Per reviewer; passed between jobs via an env var.
+# Only Codex uses the CLI output schema. Claude receives its own scale in the prompt.
 THREAD_VERDICT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -985,9 +988,10 @@ def render_context_instructions(context: dict[str, Any], reviewer: str) -> str:
     """Render review rules plus the PR's description, discussion and earlier findings."""
     label = REVIEWER_LABELS[reviewer]
     findings = context.get("findings") or []
-    severity_note = "P0/P1 findings block merging; P2/P3 do not."
+    advisory = "P2/P3/P4" if reviewer == "claude" else "P2/P3"
+    severity_note = f"P0/P1 findings block merging; {advisory} do not."
     if reviewer == "claude":
-        severity_note += " Your severities map as `important` = P1, `pre_existing` = P2, `nit` = P3."
+        severity_note += " Legacy labels map as `important` = P1, `pre_existing` = P2, `nit` = P3."
 
     if findings:
         intro = (
@@ -1016,7 +1020,9 @@ def render_context_instructions(context: dict[str, Any], reviewer: str) -> str:
             f"Your findings are your complete verdict on the current code. An earlier {label} finding that you "
             "leave out is treated as resolved, and the merge gate stops blocking on it.",
             f"Check each earlier P0/P1 finding from {label} against the current code. If it is fixed, leave it "
-            "out. If it is still present and nobody has responded to it, report it again at the same severity.",
+            "out. If it is still present and nobody has responded to it, "
+            + ("reassess it under the current rubric. Report it again if still blocking. Lower an unsupported blocker to advisory feedback or omit it."
+               if reviewer == "claude" else "report it again at the same severity."),
         ]
     rules += [
         "People respond to issues in replies on a finding, PR comments, review threads, the PR description, or by "
@@ -1034,13 +1040,13 @@ def render_context_instructions(context: dict[str, Any], reviewer: str) -> str:
         "(they disagree or accept it). Leave it out unless the code at that location changed in a way that introduces "
         "a new or worse bug. A thread resolved by someone else without an explanation is not a dismissal; check the code.\n"
         "   - A reply from an \"AI reviewer\" is an earlier re-check of that one finding. If it withdrew the finding "
-        "or lowered it to P2/P3, follow that unless the code has since changed in a way that brings the issue back.",
+        f"or lowered it to {advisory}, follow that unless the code has since changed in a way that brings the issue back.",
         "These responses also cover rewordings of the same issue at other lines, and issues that were never raised "
         "as findings but are discussed as known limitations, accepted risks or planned follow-ups.",
     ]
     if findings:
         rules.append(
-            "Do not repeat earlier P2/P3 findings that are still present. They are already on the pull request. "
+            f"Do not repeat earlier {advisory} findings that are still present. They are already on the pull request. "
             "The exception is one you judge to be P0/P1: report it at that severity and say why."
         )
     rules += [
@@ -1310,6 +1316,7 @@ def cap_thread_checks(
 def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha: str, merge_base: str) -> str:
     """Prompt for re-checking a single finding in light of the replies in its thread."""
     label = REVIEWER_LABELS[reviewer]
+    levels = '"P0", "P1", "P2", "P3" or "P4"' if reviewer == "claude" else '"P0", "P1", "P2" or "P3"'
     severity = item.get("severity") if item.get("severity") in BADGES else "P1"
     details = []
     if item.get("location"):
@@ -1333,7 +1340,8 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         "you check it against the code; or an owner, member or collaborator made a decision about it (they accept "
         "the risk, won't fix it, defer it to a follow-up, or call it out of scope or a deliberate trade-off).",
         "- keep: the finding still stands. Give its severity now, the same as before or lower, never higher. "
-        "P0/P1 block merging; P2/P3 do not.",
+        + ("Only P0/P1 block merging.\n\n" + CLAUDE_RUBRIC if reviewer == "claude"
+           else "P0/P1 block merging; P2/P3 do not."),
         "",
         "Rules:",
         "- Only an owner, member or collaborator (including a PR author who is one) can make a decision. A reply "
@@ -1349,7 +1357,7 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         "people by login without @. If you keep the finding, say specifically what the reply missed. If you "
         "withdraw it, say why in a few words.",
         "",
-        'Return only a JSON object: {"verdict": "withdraw" or "keep", "severity": "P0", "P1", "P2" or "P3", '
+        f'Return only a JSON object: {{"verdict": "withdraw" or "keep", "severity": {levels}, '
         '"reply": "..."}. When you withdraw, repeat the original severity.',
         "",
         "<finding_thread>",
@@ -2045,23 +2053,26 @@ def _codex_common_args(*, model: str, effort: str, gateway_url: str) -> list[str
     ]
 
 
-# Calibration appended to Claude's system prompt. `/code-review` has no level for a real
-# but minor bug, and `important` blocks merging, so it sets the bar for blocking.
-CLAUDE_SEVERITY_GUIDANCE = """\
-# Severity calibration
+# Share the impact threshold across full reviews, incremental reviews and reply checks.
+CLAUDE_RUBRIC = """\
+# Severity calibration for Claude
 
-Your `important` findings block merging as P1; `pre_existing` maps to P2 (non-blocking) and `nit` maps to P3 (non-blocking).
+Default to approval. Leave useful non-blocking feedback when the change is safe to ship. A clean review is fine. Judge what merging this diff does today in a supported configuration.
 
-- Use `important` only when merging the change as it is would:
-  - break a page, feature or flow people use: an error, a crash, a wrong result, or content that is missing or can't be used (including by keyboard or screen reader);
-  - open a security vulnerability, or lose or corrupt data;
-  - break the build, the tests or a deploy.
-  You must be able to show it from the diff and the code in this repository.
-- Report a real problem below that bar as a `nit`. That includes visual polish (size, spacing, alignment, how it looks at one screen width, a flash before the page loads), wording and copy, decorative animation, scroll offsets, dead code and stale comments.
-- Anything you would want someone to confirm was intended is a `nit`, never `important`.
-- Do NOT emit `important` findings for speculative risks, hypothetical failures in external or upstream repositories, tags, or packages you cannot inspect offline (such as bumped GitHub Action or reusable workflow SHAs), or "please verify / check that X" reminders.
-- If an external reference cannot be verified from this checkout, note it briefly in your review summary or at most as a `nit` — never as `important`.
-- Do not raise hypothetical edge cases or style/policy preferences as `important`. When in doubt between `important` and `nit`, choose `nit` or omit the finding.
+- P0 (block, emergency). The change would cause a widespread outage, catastrophic data loss or critical compromise. Shipping would require immediate incident response.
+- P1 (block, serious regression). The change breaks an essential production workflow for real users, materially weakens an active access control, exposes sensitive data, loses or corrupts data, or makes the required build or production deployment fail. The impact must justify stopping this release.
+- P2 (advisory, worth fixing). A bounded bug with a workaround, a meaningful test gap, incomplete monitoring or rollback guidance, or a guard that would miss a future configuration. Give the consequence and a practical fix.
+- P3 (advisory, minor). A small usability issue, maintainability concern, unclear diagnostic or low-impact edge case.
+- P4 (advisory, optional). A polish or wording suggestion. Omit subjective preferences, repetitive nits and low-value comments.
+
+For every P0 or P1, identify the changed code, the supported input or deployed configuration that reaches it, and the serious consequence. Explain what the diff introduces or materially worsens compared with the base revision. A direct code trace is sufficient. If the evidence is missing, use P2 or lower for a useful concern or omit it. Never invent a failure scenario to justify a blocker.
+
+A required check that demonstrably fails on this revision and stops delivery can be P1. A test that would miss a hypothetical later change is P2 at most. For example, blocking the only production scraper and losing essential alerts can be P1. Missing a check for a second scraper that nobody has configured is P2 at most. Unverified external references, requests to confirm intent, speculative future inputs and pre-existing issues unchanged by this PR are never blockers.
+"""
+
+CLAUDE_SEVERITY_GUIDANCE = CLAUDE_RUBRIC + """
+Use P0, P1, P2, P3 or P4 as the severity in each finding. Keep the /code-review JSON format.
+If restricted to legacy labels, reserve `important` for blockers, use `pre_existing` for existing issues and `nit` for other advisory feedback. Return an empty findings array if there is nothing useful to flag.
 """
 
 
@@ -2688,8 +2699,7 @@ def reviewed_before(reviews_raw: list[dict[str, Any]], app_login: str, reviewer:
 
 
 def _gets_thread(finding: dict[str, Any], thread_non_blocking: bool) -> bool:
-    # After a reviewer's first review, its new P2/P3 findings go in its review summary: they
-    # never block, and threads on them kept authors going round fixing nits in every fix.
+    # Always thread blockers when possible. Advisory feedback can go in the summary.
     return thread_non_blocking or finding.get("severity") in BLOCKING_SEVERITIES
 
 
@@ -2698,7 +2708,7 @@ def wants_file_thread(finding: dict[str, Any], diff_hunks: dict[str, list[list[i
 
     Without one it's only in the review summary, where it's easy to miss and can't be replied
     to or resolved. GitHub posts each such thread on its own, with its own notification, so
-    P2/P3 findings, which don't need an answer, stay in the summary.
+    advisory findings, which don't need an answer, stay in the summary.
     """
     file_path = finding.get("file") or ""
     return (
@@ -2721,7 +2731,7 @@ def build_review_submission(
 
     `file_threads` maps a finding's position in `result["findings"]` to the file-level thread
     already posted for it; the review's marker records those threads as its own. With
-    `thread_non_blocking` off (a re-review), P2/P3 findings are listed in the summary only.
+    `thread_non_blocking` off, advisory findings are listed in the summary only.
     """
     reviewer = result["reviewer"]
     label = REVIEWER_LABELS[reviewer]
@@ -2756,7 +2766,7 @@ def build_review_submission(
 
     inline_comments: list[dict[str, Any]] = []
     unthreaded: list[dict[str, Any]] = []  # No line or file in the diff to put a thread on.
-    summary_only: list[dict[str, Any]] = []  # P2/P3 on a re-review.
+    summary_only: list[dict[str, Any]] = []  # Advisory feedback.
     for position, finding in enumerate(findings):
         if position in file_threads:
             continue
@@ -2773,6 +2783,7 @@ def build_review_submission(
 
     def compose_body(sections: list[tuple[str, list[dict[str, Any]]]]) -> str:
         non_blocking = len(findings) - blocking_count
+        advisory = "P2/P3/P4" if reviewer == "claude" else "P2/P3"
         review_base = str(result.get("review_base") or "")
         scope = (
             f"incremental `{review_base[:7]}..{commit[:7]}`"
@@ -2784,7 +2795,7 @@ def build_review_submission(
         else:
             header = (
                 f"**{label} Review (`{model}`):** Found {len(findings)} issue(s) on {scope} "
-                f"({blocking_count} blocking P0/P1, {non_blocking} non-blocking P2/P3)."
+                f"({blocking_count} blocking P0/P1, {non_blocking} non-blocking {advisory})."
             )
         parts = [header]
         context_stats = result.get("context") or {}
@@ -2852,8 +2863,9 @@ def cmd_post_review(args: argparse.Namespace) -> int:
     findings = (result.get("findings") or []) if result.get("status") == "completed" else []
     reviewer = result.get("reviewer") or args.reviewer
     app_slug = os.environ.get("APP_SLUG", "")
-    thread_non_blocking = True
-    if findings and app_slug:
+    # Required conversation resolution can otherwise turn advisory Claude comments into merge blockers.
+    thread_non_blocking = reviewer != "claude"
+    if thread_non_blocking and findings and app_slug:
         try:
             reviews_raw = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
             thread_non_blocking = not reviewed_before(reviews_raw, f"{app_slug}[bot]", reviewer)
@@ -2991,7 +3003,7 @@ def evaluate_pr_state(
                 legacy_codex_blocking_commits.append(str(c["commit"]))
 
     # A blocking inline finding stops blocking if either:
-    # 1. A thread re-check by the app withdrew it or lowered it to P2/P3. The re-check that
+    # 1. A thread re-check by the app withdrew it or lowered it below P1. The re-check that
     #    answered the newest reply wins (ties: the later one), as in threads_to_resolve, so a
     #    stale one from an overlapping run can't override it; or
     # 2. Its review thread was resolved by a trusted person (collaborator / private-repo member).

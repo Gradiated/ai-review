@@ -16,12 +16,11 @@
 #   `codex exec review --base ...`) via the tailnet Internal AI Gateway
 #   (`tag:ai-review` -> `tag:internal-ai-gateway:8317`). Each reviewer posts its
 #   findings as `gradiated-review[bot]` immediately upon finishing without
-#   waiting for the other: a thread on the finding's line if it's in the diff,
-#   else (for a P0/P1) on its file if that's in the PR, else just in the
-#   summary. After its first review of a PR, a reviewer's new P2/P3 findings go
-#   in the summary only.
+#   waiting for the other. P0/P1 findings get a thread on the line or file
+#   when possible. Claude puts P2 through P4 in the summary on every review.
+#   Codex puts P2/P3 in the summary after its first review.
 # - `gate`: waits for both reviewers, updates `AI review passed`, and approves
-#   when both Claude and Codex passed with no blocking P0/P1 findings (P2/P3
+#   when both Claude and Codex passed with no blocking P0/P1 findings (advisory
 #   findings and unresolved review threads do not block approval), every
 #   earlier P0/P1 was followed by a later clean review from that reviewer (of a
 #   newer commit, or a re-review of the same commit), and neither failed on `head`.

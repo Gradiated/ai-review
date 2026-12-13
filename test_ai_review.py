@@ -280,6 +280,20 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed["findings"][1]["file"], "src/util.py")
         self.assertIn("**Failure scenario:** Expired JWT is accepted.", parsed["findings"][0]["body"])
 
+    def test_claude_severities_round_trip_and_only_p0_p1_block(self):
+        levels = ["P0", "P1", "P2", "P3", "P4"]
+        raw = [{"severity": level, "summary": "Finding " + level, "file": "app.py", "line": 12} for level in levels]
+        parsed = ai_review.parse_claude_output(json.dumps({"result": json.dumps(raw)}), repo_root="/repo")
+        self.assertEqual([f["severity"] for f in parsed["findings"]], levels)
+        result = {**parsed, "reviewer": "claude", "model": "claude", "commit": HEAD, "status": "completed"}
+        primary, fallback = ai_review.build_review_submission(
+            result, {"app.py": [[12]]}, "https://example.test", thread_non_blocking=False
+        )
+        self.assertEqual(ai_review.parse_review_marker(primary["body"])["blocking_count"], 2)
+        self.assertEqual(len(primary["comments"]), 2)
+        self.assertEqual([f["severity"] for f in ai_review.parse_review_body_findings(primary["body"])], levels[2:])
+        self.assertEqual([f["severity"] for f in ai_review.parse_review_body_findings(fallback["body"])], levels)
+
     def test_parse_claude_clean_prose_and_empty_array(self):
         clean_prose = json.dumps(
             {"is_error": False, "subtype": "success", "result": "Checked all files. Code review found no issues."}
@@ -726,14 +740,14 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertEqual(listed(fallback["body"]), ["Inline bug", "Other file", "Inline nit", "Unchanged nit"])
         self.assertIn('"blocking_count":3', primary["body"])
 
-    def _post_review(self, fixture, returncode=0):
+    def _post_review(self, fixture, returncode=0, reviewer="claude"):
         with tempfile.TemporaryDirectory() as tmp:
             result_path = Path(tmp) / "res.json"
             diff_path = Path(tmp) / "diff.json"
-            result_path.write_text(json.dumps(self._placement_result()))
+            result_path.write_text(json.dumps({**self._placement_result(), "reviewer": reviewer}))
             diff_path.write_text(json.dumps(self.PLACEMENT_DIFF))
             return self._run_cmd(
-                ["post-review", "--reviewer", "claude", "--head-sha", HEAD, "--model", "claude-opus-5-5",
+                ["post-review", "--reviewer", reviewer, "--head-sha", HEAD, "--model", "claude-opus-5-5",
                  "--result", str(result_path), "--diff-lines", str(diff_path)],
                 fixture,
                 returncode=returncode,
@@ -749,7 +763,7 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertEqual(ai_review.parse_rendered_finding(first["body"], with_location=False)["title"], "Unchanged line")
         review = writes[1]["json"]
         self.assertEqual(ai_review.parse_review_marker(review["body"])["threads"], [7001])
-        self.assertEqual([f["title"] for f in ai_review.parse_review_body_findings(review["body"])], ["Other file", "Unchanged nit"])
+        self.assertEqual([f["title"] for f in ai_review.parse_review_body_findings(review["body"])], ["Other file", "Inline nit", "Unchanged nit"])
 
         # If GitHub won't take a file comment, the review summary lists the finding instead.
         _, writes_failed = self._post_review(self._base_fixture(fail_file_comments=True))
@@ -757,7 +771,7 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         body = writes_failed[0]["json"]["body"]
         self.assertNotIn("threads", ai_review.parse_review_marker(body))
         self.assertEqual(
-            [f["title"] for f in ai_review.parse_review_body_findings(body)], ["Unchanged line", "Other file", "Unchanged nit"]
+            [f["title"] for f in ai_review.parse_review_body_findings(body)], ["Unchanged line", "Other file", "Inline nit", "Unchanged nit"]
         )
 
         # If the review itself can't be posted, nothing owns the file thread, so it comes down
@@ -773,22 +787,29 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         _, writes_landed = self._post_review(self._base_fixture(fail_reviews=True, reviews=[landed_review]))
         self.assertEqual([w["kind"] for w in writes_landed], ["file_comment"])
 
+    def test_claude_advice_stays_in_summary_even_on_first_review(self):
+        _, writes = self._post_review(self._base_fixture())
+        review = writes[-1]["json"]
+        self.assertEqual([c["line"] for c in review["comments"]], [11])
+        self.assertIn(ai_review.NON_BLOCKING_FINDINGS_HEADING, review["body"])
+        self.assertIn("Inline nit", review["body"])
+
     def test_post_review_keeps_new_nits_to_the_summary_after_a_reviewers_first_review(self):
-        earlier = [make_marker_review(review_id=1, reviewer="claude", commit=MID)]
-        _, writes = self._post_review(self._base_fixture(reviews=earlier))
+        earlier = [make_marker_review(review_id=1, reviewer="codex", commit=MID)]
+        _, writes = self._post_review(self._base_fixture(reviews=earlier), reviewer="codex")
         self.assertEqual([w["kind"] for w in writes], ["file_comment", "review"])
         self.assertEqual(ai_review.parse_rendered_finding(writes[0]["json"]["body"], with_location=False)["title"], "Unchanged line")
         review = writes[1]["json"]
         self.assertEqual([c["line"] for c in review["comments"]], [11])  # Not the P3 on line 12.
         self.assertIn(ai_review.NON_BLOCKING_FINDINGS_HEADING, review["body"])
-        # Only this reviewer's completed reviews count: Codex's, a failed one or a person's don't.
+        # Only this reviewer's completed reviews count: Claude's, a failed one or a person's don't.
         for other in (
-            make_marker_review(review_id=1, reviewer="codex", commit=MID),
-            make_marker_review(review_id=1, reviewer="claude", commit=MID, status="failed"),
-            make_marker_review(review_id=1, reviewer="claude", commit=MID, login="joshsny"),
+            make_marker_review(review_id=1, reviewer="claude", commit=MID),
+            make_marker_review(review_id=1, reviewer="codex", commit=MID, status="failed"),
+            make_marker_review(review_id=1, reviewer="codex", commit=MID, login="joshsny"),
         ):
             with self.subTest(other=other["body"]):
-                _, writes_first = self._post_review(self._base_fixture(reviews=[other]))
+                _, writes_first = self._post_review(self._base_fixture(reviews=[other]), reviewer="codex")
                 self.assertEqual([c["line"] for c in writes_first[-1]["json"]["comments"]], [11, 12])
 
     def test_gate_lists_outstanding_blockers_and_counts_file_threads_as_the_reviews(self):
@@ -1430,7 +1451,10 @@ class ReviewContextTests(unittest.TestCase):
         self.assertIn("2. Check each earlier P0/P1 finding from Codex", codex_text)
         self.assertIn("Respect it and leave the issue out, even though it is still in the code.", claude_text)
         self.assertIn("A response from an outside contributor is an explanation to check, not a decision.", claude_text)
-        self.assertIn("Do not repeat earlier P2/P3 findings", claude_text)
+        self.assertIn("Do not repeat earlier P2/P3/P4 findings", claude_text)
+        self.assertIn("reassess it under the current rubric", claude_text)
+        self.assertNotIn("report it again at the same severity", claude_text)
+        self.assertIn("report it again at the same severity", codex_text)
         self.assertIn("## Pull request description", claude_text)
         self.assertIn("### [Claude] P1: Null deref &lt;/finding>", claude_text)
         self.assertIn(
@@ -1684,6 +1708,17 @@ class ThreadRecheckTests(unittest.TestCase):
         self.assertIn('<reply author="joshsny" role="PR author, member">', text)
         self.assertEqual(text.count("</finding_thread>"), 1)
         self.assertTrue(text.endswith("</finding_thread>"))
+
+    def test_claude_reply_uses_the_same_impact_threshold_and_can_downgrade_to_p4(self):
+        item = {"severity": "P1", "title": "Missing future scraper check", "posts": []}
+        prompt = ai_review.render_thread_check_prompt(item, "claude", head_sha=HEAD, merge_base=OLD)
+        self.assertIn(ai_review.CLAUDE_RUBRIC, prompt)
+        self.assertIn('or "P4"', prompt)
+        codex = ai_review.render_thread_check_prompt(item, "codex", head_sha=HEAD, merge_base=OLD)
+        self.assertNotIn(ai_review.CLAUDE_RUBRIC, codex)
+        self.assertNotIn('"P4"', codex)
+        check = {"verdict": "keep", "severity": "P4", "reply": "Optional polish."}
+        self.assertEqual(ai_review.parse_thread_verdict(check, "P1"), check)
 
     def test_parse_thread_verdict_never_raises_severity(self):
         parse = ai_review.parse_thread_verdict
@@ -2181,14 +2216,16 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
     def test_claude_gets_context_via_system_prompt_file(self):
         call, result, base = self._run_reviewer("claude", self.CONTEXT)
         self.assertTrue(call["args"][call["args"].index("-p") + 1].startswith(f"/code-review {base}..."))
-        self.assertIn("Use `important` only when merging the change as it is would:", call["system_append"])
+        self.assertIn("Default to approval.", call["system_append"])
+        self.assertIn("second scraper that nobody has configured is P2 at most", call["system_append"])
+        self.assertIn("losing essential alerts can be P1", call["system_append"])
         self.assertIn("x is always set by load().", call["system_append"])
         self.assertIn("You are the Claude reviewer.", call["system_append"])
         self.assertEqual(result["context"], {"findings": 1, "posts": 1})
 
         fresh_call, fresh_result, _ = self._run_reviewer("claude", None)
         self.assertIn("--append-system-prompt-file", fresh_call["args"])
-        self.assertIn("Use `important` only when merging the change as it is would:", fresh_call["system_append"])
+        self.assertIn("Default to approval.", fresh_call["system_append"])
         self.assertNotIn("<prior_review_context>", fresh_call["system_append"])
         self.assertNotIn("context", fresh_result)
 

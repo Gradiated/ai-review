@@ -76,7 +76,7 @@ jobs:
           fi
           is_finding=$(gh api "repos/${REPO}/pulls/comments/${PARENT_ID}" --jq '
             .user.login == "gradiated-review[bot]" and .user.type == "Bot" and
-            (.body | test("^\\*\\*<sub><sub>!\\[P[0-3] Badge\\]"))')
+            (.body | test("^\\*\\*<sub><sub>!\\[P[0-4] Badge\\]"))')
           if [ "$is_finding" != "true" ]; then
             echo "Reply is not on an AI finding; nothing to do."
             exit 0

@@ -2250,7 +2250,7 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
 class ResolvedFindingTests(GhHarness, unittest.TestCase):
     def test_inline_finding_includes_resolve_hint_and_round_trips_cleanly(self):
         rendered = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref", body="cfg may be None."))
-        self.assertIn("If you disagree with this finding, you can resolve the thread", rendered)
+        self.assertIn("Dismiss this if you don't think it's worth fixing: resolve the thread.", rendered)
         parsed = ai_review.parse_rendered_finding(rendered, with_location=False)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["body"], "cfg may be None.")

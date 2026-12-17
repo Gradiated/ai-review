@@ -96,7 +96,7 @@ HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 FINDING_HEADER_RE = re.compile(
     r"^\*\*<sub><sub>!\[(P[0-4]) Badge\]\([^)\s]*\)</sub></sub> \[(Claude|Codex)\] (.+)\*\*\s*$"
 )
-FINDING_DISAGREE_FOOTER = "_If you disagree with this finding, you can resolve the thread._"
+FINDING_DISAGREE_FOOTER = "_Dismiss this if you don't think it's worth fixing: resolve the thread._"
 NON_BLOCKING_FINDINGS_HEADING = "### Non-blocking findings"
 FINDINGS_SECTION_RE = re.compile(
     r"^### (?:Findings(?: \(outside diff hunks\))?|Non-blocking findings)[ \t]*$", re.MULTILINE

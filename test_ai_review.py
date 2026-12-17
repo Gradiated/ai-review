@@ -185,7 +185,7 @@ elif "/pulls/" in endpoint:
         "title": fixture.get("title", "Test PR"),
         "head": {
             "sha": fixture["head"],
-            "repo": {"full_name": fixture.get("head_repo", "Gradiated/gradiated")},
+            "repo": {"full_name": fixture["head_repo"]} if fixture["head_repo"] else None,
         },
         "base": {"ref": fixture["base"], "sha": fixture.get("base_sha", "b" * 40), "repo": {"private": fixture.get("private", False) or fixture.get("visibility") == "internal", "visibility": fixture.get("visibility") or ("private" if fixture.get("private") else "public")}},
         "user": {"login": fixture["author"]},
@@ -831,6 +831,10 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("  - P1 [Inline bug](https://github.test/c/1000)", gate)
         self.assertIn("  - P1 [Unchanged line](https://github.test/c/1500)", gate)
 
+        _, fork = self._run_cmd(["evaluate-gate"], {**fixture, "head_repo": "outside/grad"})
+        self.assertEqual((fork[0]["state"], fork[-1]["event"]), ("failure", "COMMENT"))
+        self.assertIn("[Inline bug]", fork[-1]["body"])
+
         # Resolving the file-level thread clears its finding from Claude's review...
         resolved_file = make_thread(comments[1]["body"], first_id=1500, resolved=True, resolved_by="joshsny")
         _, writes_one = self._run_cmd(["evaluate-gate"], {**fixture, "threads": [resolved_file]})
@@ -865,6 +869,53 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("[Unchanged line]", writes_added[1]["body"])
 
     # --- evaluate-gate tests ---
+
+    def test_passing_fork_posts_comment_even_on_manual_or_gate_only_runs(self):
+        reviews = [make_marker_review(review_id=i, reviewer=r, commit=HEAD)
+                   for i, r in enumerate(("claude", "codex"), 1)]
+        for source, requested in (("outside/grad", "true"), ("outside/grad", "false"), (None, "false")):
+            with self.subTest(source=source, requested=requested):
+                _, writes = self._run_cmd(
+                    ["evaluate-gate"], self._base_fixture(head_repo=source, reviews=reviews),
+                    {"REQUESTED": requested},
+                )
+                status, review = writes
+                self.assertEqual(status["state"], "success")
+                self.assertEqual((review["event"], review["commit_id"]), ("COMMENT", HEAD))
+                self.assertIn("maintainer", review["body"])
+                self.assertNotIn("**Approved", review["body"])
+                self.assertIn("Claude", review["body"])
+                self.assertIn("Codex", review["body"])
+
+    def test_fork_failure_still_reports_outstanding_review(self):
+        _, writes = self._run_cmd(
+            ["evaluate-gate"], self._base_fixture(head_repo="outside/grad"),
+            {"CLAUDE_JOB_RESULT": "failure"},
+        )
+        self.assertEqual((writes[0]["state"], writes[1]["event"]), ("failure", "COMMENT"))
+        self.assertIn("Claude", writes[1]["body"])
+        self.assertNotIn("I re-run reviews on pushes", writes[1]["body"])
+        self.assertIn("Claude", ai_review._gate_items(writes[1]["body"]))
+
+    def test_sweep_does_not_keep_dispatching_passing_forks(self):
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/review.yml").read_text())
+        script = workflow["jobs"]["sweep"]["steps"][-1]["run"]
+        # Exercise the actual selection against GitHub-shaped data, without dispatching a workflow.
+        query = script.split("prs.json > gate_prs.txt", 1)[0].rsplit("'", 2)[1]
+        nodes = [
+            {"number": i, "headRepository": {"nameWithOwner": name} if name else None,
+             "latestOpinionatedReviews": {"nodes": []},
+             "commits": {"nodes": [{"commit": {"status": {"context": {"state": "SUCCESS"}}}}]}}
+            for i, name in enumerate(("Gradiated/grad", "outside/grad", None), 1)
+        ]
+        data = {"data": {"repository": {"pullRequests": {"nodes": nodes}}}}
+        result = subprocess.run(
+            ["jq", "-r", "--arg", "repo", "Gradiated/grad", query],
+            input=json.dumps(data), text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "1")
 
     def test_requires_both_claude_and_codex_before_approving(self):
         # Claude alone -> pending, no approval
@@ -1164,7 +1215,7 @@ class WorkflowIntegrationTests(GhHarness, unittest.TestCase):
         self.assertIn("resolve-threads", resolve_step["run"])
         self.assertEqual(resolve_step["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
         # Evaluating the gate comes first, so resolving threads can't run the job out of time before it.
-        self.assertLess(gate_steps.index("Evaluate AI reviews and approve"), gate_steps.index("Resolve withdrawn findings' threads"))
+        self.assertLess(gate_steps.index("Evaluate AI reviews and approve only same-repository PRs"), gate_steps.index("Resolve withdrawn findings' threads"))
         self.assertLess(resolve_step["timeout-minutes"], jobs["gate"]["timeout-minutes"])
 
 

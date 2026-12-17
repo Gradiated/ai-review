@@ -19,7 +19,7 @@
 #   waiting for the other. P0/P1 findings get a thread on the line or file
 #   when possible. Claude puts P2 through P4 in the summary on every review.
 #   Codex puts P2/P3 in the summary after its first review.
-# - `gate`: waits for both reviewers, updates `AI review passed`, and approves
+# - `gate`: posts comments only on forks. It updates `AI review passed` and approves same-repo PRs
 #   when both Claude and Codex passed with no blocking P0/P1 findings (advisory
 #   findings and unresolved review threads do not block approval), every
 #   earlier P0/P1 was followed by a later clean review from that reviewer (of a
@@ -124,7 +124,9 @@ jobs:
                 }
               }
             }' > prs.json
-          jq -r '.data.repository.pullRequests.nodes[]
+          # Passing forks deliberately have no app approval. Do not retry them every sweep.
+          jq -r --arg repo "$REPO" '.data.repository.pullRequests.nodes[]
+            | select(.headRepository.nameWithOwner == $repo)
             | select(
                 .commits.nodes[0].commit.status.context.state == "SUCCESS" or
                 (
@@ -622,7 +624,7 @@ jobs:
             "https://raw.githubusercontent.com/${WORKFLOW_REPO}/${WORKFLOW_SHA}/ai_review.py" \
             -o "$RUNNER_TEMP/review-work/ai_review.py"
 
-      - name: Evaluate AI reviews and approve
+      - name: Evaluate AI reviews and approve only same-repository PRs
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           STATUS_TOKEN: ${{ vars.AI_REVIEW_STATUS_AS_APP == 'true' && steps.app-token.outputs.token || github.token }}

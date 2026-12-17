@@ -1572,6 +1572,11 @@ def collect_review_context(
     return json.dumps(context, separators=(",", ":"))
 
 
+def _same_repo(pr_data: dict[str, Any], repo: str) -> bool:
+    """Only a confirmed same-repository head can receive automatic approval."""
+    return ((pr_data.get("head") or {}).get("repo") or {}).get("full_name") == repo
+
+
 def _repo_private(pr_data: dict[str, Any]) -> bool:
     # Internal repositories also report private=true, but every enterprise member can comment there.
     repo = ((pr_data.get("base") or {}).get("repo")) or {}
@@ -1833,8 +1838,7 @@ def cmd_prepare(_args: argparse.Namespace) -> int:
     base_ref = pr_data["base"]["ref"]
     pr_title = pr_data.get("title") or f"PR #{pr}"
     is_draft = bool(pr_data.get("draft"))
-    head_repo = (pr_data.get("head") or {}).get("repo") or {}
-    is_fork = head_repo.get("full_name") != repo
+    is_fork = not _same_repo(pr_data, repo)
 
     if event in ("pull_request_target", "workflow_run"):
         if is_draft:
@@ -2422,7 +2426,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     # A push to a same-repo, non-draft PR starts a run that re-checks these replies itself, and an
     # answer about older code posted after its answer would count as the latest re-check. Fork
     # and draft PRs get no such run, so they're answered here.
-    follows = ((pr_data.get("head") or {}).get("repo") or {}).get("full_name") == repo and not pr_data.get("draft")
+    follows = _same_repo(pr_data, repo) and not pr_data.get("draft")
     if head and commit and head != commit and follows:
         print(f"PR #{pr} moved from {commit[:7]} to {head[:7]}; leaving these replies to the run for {head[:7]}.")
         write_github_outputs({"replied": "false"})
@@ -3193,7 +3197,7 @@ def evaluate_pr_state(
     }
 
 
-GATE_ITEMS_RE = re.compile(r"\A\*\*Not approved yet\.\*\* Outstanding:\n\n(.*?)\n\nI re-run reviews", re.DOTALL)
+GATE_ITEMS_RE = re.compile(r"\A\*\*Not approved yet\.\*\* Outstanding:\n\n(.*?)\n\n(?:I re-run reviews|A maintainer can comment)", re.DOTALL)
 
 
 def _gate_items(body: str) -> str | None:
@@ -3272,6 +3276,8 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
         token=status_token,
     )
 
+    # Re-check origin at the final write, including manual and gate-only dispatches.
+    same_repo = _same_repo(pr_data, repo)
     items = state["items"]
     approval_id = state["approval_id"]
     if items:
@@ -3282,13 +3288,19 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
         headline = "\n".join(item for item in items if item.startswith("- "))
         digest = hashlib.sha256(headline.encode("utf-8")).hexdigest()[:16]
         marker = f"{GATE_STATE_PREFIX}{digest} -->"
+        guidance = (
+            "I re-run reviews on pushes and re-check resolved threads every 15 minutes. "
+            "Comment `@gradiated-review` to re-check now, or `/rereview` (`/review --force`) to re-run both reviewers."
+            if same_repo else
+            "A maintainer can comment `@gradiated-review` to re-check this fork or `/rereview` to run both reviewers again."
+        )
         body = "\n".join(
             [
                 "**Not approved yet.** Outstanding:",
                 "",
                 joined,
                 "",
-                "I re-run reviews on pushes and re-check resolved threads every 15 minutes. Comment `@gradiated-review` to re-check now, or `/rereview` (`/review --force`) to re-run both reviewers.",
+                guidance,
                 "",
                 f"Rule: `.github/workflows/ai-review-gate.yml`. Run: {run_url}",
                 marker,
@@ -3323,7 +3335,7 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
         )
         return 0
 
-    if approval_id is not None:
+    if same_repo and approval_id is not None:
         print(f"PR #{pr}: {app_login} already approved.")
         return 0
 
@@ -3343,19 +3355,21 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
             )
     body = "\n".join(
         [
-            "**Approved.** Both AI reviews passed:",
+            "**Approved.** Both AI reviews passed:" if same_repo else
+            "**Both AI reviews passed.** Fork PR approval is left to a maintainer.",
             "",
             *based,
             "",
             f"Rule: `.github/workflows/ai-review-gate.yml`. Run: {run_url}",
         ]
     )
-    print(f"PR #{pr} {head_sha}: approving")
+    event = "APPROVE" if same_repo else "COMMENT"
+    print(f"PR #{pr} {head_sha}: posting {event}")
     gh_api(
         f"repos/{repo}/pulls/{pr}/reviews",
         token=token,
         method="POST",
-        fields={"event": "APPROVE", "commit_id": head_sha, "body": body},
+        fields={"event": event, "commit_id": head_sha, "body": body},
     )
     return 0
 

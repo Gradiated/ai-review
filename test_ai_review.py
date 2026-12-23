@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -2122,7 +2123,7 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         body = ai_review.format_thread_reply(reviewer="claude", model="m", commit=HEAD, check={"original_severity": "P1", "reply": self.ARGUMENT, **check})
         return (APP, "Bot", "NONE", body)
 
-    def _check(self, fixture, model, reviewer="claude") -> dict:
+    def _check(self, fixture, model, reviewer="claude", returncode=0) -> dict:
         """The result of prepare, then the re-check with `model` as the model's answer (a list: one per try)."""
         out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch"})
         [item] = json.loads(out[f"{reviewer}_threads"])
@@ -2137,7 +2138,7 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
                 mock.patch.object(ai_review, f"_run_{reviewer}_thread_check", side_effect=model if isinstance(model, list) else [model]),
                 mock.patch("builtins.print"),
             ):
-                self.assertEqual(ai_review.main(args), 0)
+                self.assertEqual(ai_review.main(args), returncode)
             return json.loads(result.read_text())
 
     def _post(self, fixture, data) -> list[dict]:
@@ -2240,17 +2241,24 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
     def test_unconfirmed_acceptance_is_retried_then_answered_with_how_to_accept(self):
         replies = [("joshsny", "User", "MEMBER", "Accepting this risk.")]
         wrong, right = self._model(quote="accepting this risk"), self._model(quote="accepting this risk", by="joshsny")
-        with mock.patch.object(ai_review.time, "sleep"):
+        # Retried even when the first try was slow (each clock reading here is a minute later).
+        with mock.patch.object(ai_review.time, "sleep"), mock.patch.object(ai_review.time, "monotonic", side_effect=itertools.count(0, 60)):
             answer, state = self._recheck("P1", replies, [wrong, right])
             self.assertTrue(ai_review.parse_thread_marker(answer)["accepted"])
             self.assertEqual(state, "success")
-            answer, state = self._recheck("P1", replies, [wrong, wrong])
-            self.assertIn("Still stands (P1).", answer)
-            self.assertEqual(answer.split("\n\n")[1:-1], ["I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet.", ai_review.HOW_TO_ACCEPT])
-            self.assertEqual(state, "failure")
-            # One that was already withdrawn isn't raised again by it.
-            withdrawn = [("joshsny", "User", "MEMBER", "Not reachable."), self._recheck_reply(verdict="withdraw", severity="P1", seen=1001), *replies]
-            self.assertEqual(self._recheck("P1", withdrawn, [wrong, wrong])[1], "success")
+            for second in (wrong, {"response": "nonsense"}):
+                answer, state = self._recheck("P1", replies, [wrong, second])
+                self.assertIn("Still stands (P1).", answer)
+                self.assertEqual(answer.split("\n\n")[1:-1], ["I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet.", ai_review.HOW_TO_ACCEPT])
+                self.assertEqual(state, "failure")
+            # One that no longer blocks isn't raised again, and the reply, maybe an objection, stays pending.
+            withdrawn = self._recheck_reply(verdict="withdraw", severity="P1", seen=1001)
+            resolved = self._fixture("P1", replies)
+            resolved["threads"][0].update(isResolved=True, resolvedBy={"login": "joshsny"})
+            for fixture in (self._fixture("P1", [*replies, withdrawn, *replies]), resolved):
+                data = self._check(fixture, [wrong, wrong], returncode=1)
+                self.assertIn("error", data["checks"][0])
+                self.assertEqual(self._post(fixture, data), [])
 
     def test_acceptance_after_a_kept_finding_clears_it_for_good(self):
         dispute = ("joshsny", "User", "MEMBER", "cfg is never None here.")

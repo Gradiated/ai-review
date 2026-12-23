@@ -2412,6 +2412,7 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
     def check(item: dict[str, Any]) -> dict[str, Any]:
         prompt = render_thread_check_prompt(item, reviewer, head_sha=head_sha, merge_base=merge_base)
         last_err: Exception | None = None
+        unconfirmed = False
         for attempt in range(2):
             start = time.monotonic()
             try:
@@ -2433,18 +2434,24 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                 }
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-                if attempt == 0 and time.monotonic() - start < 45 and not isinstance(exc, subprocess.TimeoutExpired):
+                unconfirmed = unconfirmed or isinstance(exc, UnconfirmedAcceptance)
+                quick = time.monotonic() - start < 45 and not isinstance(exc, subprocess.TimeoutExpired)
+                if attempt == 0 and (quick or unconfirmed):
                     time.sleep(5)
                     continue
                 break
-        if isinstance(last_err, UnconfirmedAcceptance):
-            # Someone may well have accepted it, so say what would settle it rather than nothing.
-            reply = "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
+        # Someone may well have accepted it, so if it still blocks, say what would settle it. If it
+        # doesn't, the reply waits for the next run, as it may be an objection the model misread.
+        standing = leave_standing(
+            item, "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
+        )
+        still_blocks = standing["verdict"] == "keep" and standing["severity"] in BLOCKING_SEVERITIES
+        if unconfirmed and still_blocks and not item.get("resolved_trusted"):
             return {
                 "finding_id": item["finding_id"],
                 "seen": item["seen"],
                 "original_severity": item["severity"],
-                **leave_standing(item, reply),
+                **standing,
             }
         return {"finding_id": item["finding_id"], "error": str(last_err)}
 

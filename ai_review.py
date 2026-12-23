@@ -127,6 +127,12 @@ THREAD_VERDICTS = ("withdraw", "keep")
 # What the replies amount to. The model picks one; only a confirmed "acceptance" settles a finding.
 THREAD_RESPONSES = ("acceptance", "claimed_fix", "dispute", "unclear")
 HOW_TO_ACCEPT = 'To accept this as it is, reply "accepting this risk".'
+# "If": a clean review may have cleared the finding already. Accepting takes the comment too, as a
+# reply on a fork PR doesn't start a re-check.
+MAINTAINER_OPTIONS = (
+    "If it still blocks merging, a maintainer can comment `@gradiated-review` on the pull request for a new review, "
+    "or accept the finding here and then comment `@gradiated-review`."
+)
 THREAD_CHECKS_MAX_PER_REVIEWER = 4
 THREAD_CHECKS_MAX_CHARS = 40000  # Per reviewer; passed between jobs via an env var.
 # Only Codex uses the CLI output schema. Claude receives its own scale in the prompt.
@@ -1016,8 +1022,9 @@ def _neutralize(text: str) -> str:
 
 
 def _render_post(tag: str, post: dict[str, Any]) -> list[str]:
+    mark = ' unanswered="true"' if post.get("unanswered") else ""  # Only pending_thread_checks sets it.
     return [
-        f'<{tag} author="{_neutralize(post.get("author"))}" role="{_neutralize(post.get("role"))}">',
+        f'<{tag} author="{_neutralize(post.get("author"))}" role="{_neutralize(post.get("role"))}"{mark}>',
         _neutralize(post.get("body") or ""),
         f"</{tag}>",
     ]
@@ -1275,6 +1282,14 @@ def _thread_posts(
     return posts, latest, latest_human
 
 
+def _posts_to_show(posts: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    """The posts a re-check is shown, in thread order. When they don't all fit, unanswered ones go first, then the newest."""
+    ranked = sorted(range(len(posts)), key=lambda i: (not posts[i].get("unanswered"), -i))[:CONTEXT_MAX_THREAD_POSTS]
+    while len(ranked) > 1 and len(json.dumps([posts[i] for i in ranked], separators=(",", ":"))) > max_chars:
+        ranked.pop()
+    return [posts[i] for i in sorted(ranked)]
+
+
 def pending_thread_checks(
     *,
     threads: list[dict[str, Any]],
@@ -1286,9 +1301,10 @@ def pending_thread_checks(
 
     A thread is pending when a trusted human post in it is newer (by comment id) than every
     post an earlier re-check had seen, unless one recorded an acceptance: that finding is never
-    re-checked again. Ordered for cap_thread_checks: blocking (P0/P1) findings
-    first, since those hold up the gate, then open threads (and ones the gate resolved, which a
-    reply may be disputing) before ones a person resolved, then newest reply first.
+    re-checked again. Posts that new by someone who can decide are marked `unanswered`, even when a
+    re-check that hadn't seen them was posted after them. Ordered for cap_thread_checks: blocking
+    (P0/P1) findings first, since those hold up the gate, then open threads (and ones the gate
+    resolved, which a reply may be disputing) before ones a person resolved, then newest reply first.
     """
     app_slug = _bare_login(app_login)
     pending: dict[str, list[dict[str, Any]]] = {r: [] for r in REVIEWERS}
@@ -1306,27 +1322,31 @@ def pending_thread_checks(
         settled = _settled_through(latest) if latest else 0
         if latest_human <= settled:
             continue
-        waiting = [
-            _graphql_post(node, pr_author, repo_private) for node in nodes[1:] if int(node.get("databaseId") or 0) > settled
-        ]
+        # The people's posts in `posts`, with their comment ids.
+        ids = [int(node.get("databaseId") or 0) for node in nodes[1:] if _graphql_post(node, pr_author, repo_private)]
+        for comment_id, post in zip(ids, (p for p in posts if p["role"] != "AI reviewer")):
+            if comment_id > settled and _can_decide(post["role"]):
+                post["unanswered"] = True
         # resolvedBy is a User, so it's null when the gate (an app) resolved the thread.
         person_resolved[finding_id] = bool(thread.get("isResolved")) and bool((thread.get("resolvedBy") or {}).get("login"))
-        pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
-            {
-                "finding_id": finding_id,
-                "severity": parsed["severity"],
-                "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
-                "body": _truncate(parsed["body"]),
-                "location": parsed["location"],
-                "outdated": bool(thread.get("isOutdated")),
-                "resolved": bool(thread.get("isResolved")),
-                "resolved_trusted": bool(thread.get("resolvedByTrusted")),
-                "posts": posts[-CONTEXT_MAX_THREAD_POSTS:],
-                "seen": latest_human,
-                "standing": {k: latest[k] for k in ("verdict", "severity")} if latest else None,
-                "decider_waiting": any(post and _can_decide(post["role"]) for post in waiting),
-            }
-        )
+        item = {
+            "finding_id": finding_id,
+            "severity": parsed["severity"],
+            "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
+            "body": _truncate(parsed["body"]),
+            "location": parsed["location"],
+            "outdated": bool(thread.get("isOutdated")),
+            "resolved": bool(thread.get("isResolved")),
+            "resolved_trusted": bool(thread.get("resolvedByTrusted")),
+            "posts": [],
+            "seen": latest_human,
+            "standing": {k: latest[k] for k in ("verdict", "severity")} if latest else None,
+            "decider_waiting": any(post.get("unanswered") for post in posts),
+        }
+        # cap_thread_checks never takes an item over its limit, however many runs follow, so make this one fit.
+        room = THREAD_CHECKS_MAX_CHARS - len(json.dumps(item, separators=(",", ":"))) - 3
+        item["posts"] = _posts_to_show(posts, room)
+        pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(item)
 
     for reviewer in REVIEWERS:
         pending[reviewer].sort(
@@ -1426,9 +1446,9 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         f"`git diff {merge_base}...HEAD`. The code the finding points at may have moved or changed since.",
         "",
         "First set `response`. If a reply by an owner, member or collaborator accepts the finding and its author "
-        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply of theirs that no AI "
-        "reviewer has answered yet, even if an outside contributor replied after it. If there is none, classify the "
-        "newest reply from a person:",
+        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply tagged "
+        "`unanswered=\"true\"`: one of theirs that no AI reviewer has answered yet, even if a re-check or an outside "
+        "contributor's reply comes after it. If none is tagged, classify the newest reply from a person:",
         "- acceptance: they are leaving the finding as it is, whether or not they agree with it, for example "
         "\"accepting this risk\", \"ignore this\", \"won't fix\" or \"leaving as is\". Deferring it to a follow-up, or calling "
         "it out of scope or a deliberate trade-off, is an acceptance too.",
@@ -1536,8 +1556,14 @@ def leave_standing(item: dict[str, Any], reply: str) -> dict[str, Any]:
     return {**standing, "reply": reply}
 
 
-def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
-    """The outcome of re-checking `item`. The model's verdict decides it unless it read an acceptance.
+def _still_blocks(item: dict[str, Any]) -> bool:
+    """Whether the finding blocks where its latest re-check, if any, left it. Later reviews aren't considered."""
+    standing = leave_standing(item, "")
+    return standing["verdict"] == "keep" and standing["severity"] in BLOCKING_SEVERITIES
+
+
+def _read_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
+    """What the model's answer makes of `item`. Its verdict decides that unless it read an acceptance.
 
     An acceptance is decided here: the words the model copied must be in a reply by the person it
     named, who must be able to decide. Text they quote (`>` lines) isn't theirs: it can hold an
@@ -1575,11 +1601,36 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     raise UnconfirmedAcceptance(f"Thread re-check reported an acceptance that isn't in a reply by {login!r}.")
 
 
+def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
+    """The outcome of re-checking `item`: what the model's answer makes of it, unless the finding is held.
+
+    A blocking finding is held where it stands, whatever the model answered, until someone who can
+    decide replies. A reply an earlier re-check answered doesn't count. The outcome's `held` then
+    says what a maintainer can do, and `unheld` is the outcome without the hold, which counts if the
+    thread turns out to be resolved by someone who can decide (see cmd_post_thread_replies).
+    Raises what _read_thread_check raises.
+    """
+    check = _read_thread_check(data, item)
+    if not _still_blocks(item) or item.get("decider_waiting"):
+        return check
+    standing = leave_standing(item, check["reply"])
+    held = MAINTAINER_OPTIONS
+    if check.get("accepted"):
+        standing["reply"] = "An earlier re-check already answered that acceptance, so it has to be repeated to count."
+    elif check["verdict"] == "withdraw":
+        held = f"I would withdraw this finding. {held}"
+    elif check["severity"] > standing["severity"]:  # "P0" < "P1" < ...: a higher string is less severe.
+        held = f"I would lower this finding to {check['severity']}. {held}"
+    return {**standing, "held": held, "unheld": check}
+
+
 def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[str, Any]) -> str:
     label = REVIEWER_LABELS[reviewer]
     original = check["original_severity"]
     accepted = bool(check.get("accepted"))
-    if check["verdict"] == "withdraw":
+    if check.get("held"):
+        outcome = f"Unchanged ({check['severity']})."
+    elif check["verdict"] == "withdraw":
         outcome = "Accepted." if accepted else "Withdrawn."
     elif check["severity"] == original:
         outcome = f"Still stands ({original})."
@@ -1597,7 +1648,7 @@ def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[s
     )
     parts = [f"**{label} re-check (`{model}`) on `{commit[:7]}`:** {outcome}", check["reply"]]
     if check["verdict"] == "keep" and check["severity"] in BLOCKING_SEVERITIES:
-        parts.append(HOW_TO_ACCEPT)
+        parts += [check["held"], HOW_TO_ACCEPT] if check.get("held") else [HOW_TO_ACCEPT]
     return "\n\n".join([*parts, marker])
 
 
@@ -2495,16 +2546,14 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                 break
         # Someone may well have accepted it, so if it still blocks, say what would settle it. If it
         # doesn't, the reply waits for the next run, as it may be an objection the model misread.
-        standing = leave_standing(
-            item, "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
-        )
-        still_blocks = standing["verdict"] == "keep" and standing["severity"] in BLOCKING_SEVERITIES
-        if unconfirmed and still_blocks and not item.get("resolved_trusted"):
+        if unconfirmed and _still_blocks(item) and not item.get("resolved_trusted"):
             return {
                 "finding_id": item["finding_id"],
                 "seen": item["seen"],
                 "original_severity": item["severity"],
-                **standing,
+                **leave_standing(
+                    item, "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
+                ),
             }
         return {"finding_id": item["finding_id"], "error": str(last_err)}
 
@@ -2618,6 +2667,8 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
             failures += 1
             print(f"Re-check of finding {finding_id} has no valid `seen` comment id; not answering.", file=sys.stderr)
             continue
+        if check.get("held") and finding_id in resolved_by_person:
+            check = {**check, **check["unheld"], "held": ""}  # Someone who can decide resolved the thread.
         # An overlapping run (e.g. an `@gradiated-review` one) answered these replies on this
         # commit, or newer ones on any commit, so this answer adds nothing or is already stale.
         if any(_already_settled(check, commit, s, c) for c, s in answered.get(finding_id, [])):

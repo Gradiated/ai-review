@@ -106,7 +106,7 @@ CONTEXT_TAG_RE = re.compile(r"<(/?)(prior_review_context|finding_thread|new_find
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 WRITE_ROLES = ("admin", "maintain", "write")  # Repository roles that can request reviews and make decisions.
 CONTEXT_VERSION = 2
-CONTEXT_MAX_CHARS = 48000  # Passed between jobs via an env var (Linux caps one at 128 KiB).
+CONTEXT_MAX_CHARS = 48000  # Without the posts' anchors. Passed between jobs via an env var (Linux caps one at 128 KiB).
 CONTEXT_FIELD_MAX_CHARS = 1200  # AI finding bodies.
 CONTEXT_HUMAN_MAX_CHARS = 2000  # Each human comment or reply.
 CONTEXT_DESCRIPTION_MAX_CHARS = 4000
@@ -115,10 +115,11 @@ CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
 CONTEXT_CUT_MARK = "\n…\n"  # Joins the kept parts of a shortened post.
 CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
-# Where a new sentence clearly starts: a capital after a full stop, a list item or a blank line. Not a line break or "e.g.".
-SENTENCE_START_RE = re.compile(
-    r"(?<![.…])(?<!e\.g)(?<!i\.e)[.!?][\"'’”)\]*_`]*\s+(?=[\"'‘“(\[*_`]*[A-Z])|\n\s*\n|\n(?=\s*(?:[-*+]|\d+[.)])\s)"
-)
+# Where a sentence in a shortened post clearly ends and the next one starts. Not at a line break, "e.g." or "...", and not
+# at a list item that may belong to a sentence before it ("I won't do either of these:").
+_FULL_STOP = r"(?<![.…])(?<!e\.g)(?<!i\.e)[.!?][\"'’”)\]*_`]*"
+SENTENCE_END_RE = re.compile(rf"{_FULL_STOP}(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n|\Z)|(?<!:)\n\s*\n")
+SENTENCE_START_RE = re.compile(rf"{_FULL_STOP}\s+(?=[\"'‘“(\[*_`]*[A-Z])|(?<!:)\n\s*\n(?!\s*(?:[-*+]|\d+[.)])\s)")
 QUOTED_LINE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)  # Text a post quotes, which isn't its author's.
 # Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
 DECISION_RE = re.compile(
@@ -799,6 +800,15 @@ def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] |
     return parsed
 
 
+def _context_size(obj: Any) -> int:
+    """An item's length in the review context, without its posts' anchors.
+
+    Only the check of Claude's findings uses those, so they don't cost Codex any of the discussion. They're shorter
+    than the rest of the shortest post, so they can't double the context.
+    """
+    return len(re.sub(r',"anchor":"[^"]*"', "", json.dumps(obj, separators=(",", ":"))))
+
+
 def _is_decision(post: dict[str, str]) -> bool:
     """Whether a post reads like a decision by someone who can make one."""
     return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]))
@@ -994,23 +1004,20 @@ def build_review_context(
     if not candidates and not description:
         return None
 
-    def size(obj: Any) -> int:
-        return len(json.dumps(obj, separators=(",", ":")))
-
     empty = {"v": CONTEXT_VERSION, "description": description, "findings": [], "discussions": [], "comments": [], "omitted": 0}
-    budget = max_chars - 16 - size(empty)  # Small margin for the final `omitted` digits.
+    budget = max_chars - 16 - _context_size(empty)  # Small margin for the final `omitted` digits.
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]), reverse=True)
     shown = [item for *_, item in candidates]
     important = [item for tier, *_, item in candidates if tier <= 3]
-    if sum(size(item) + 1 for item in important) > budget:
+    if sum(_context_size(item) + 1 for item in important) > budget:
         for cut in CONTEXT_CUTS:
             shown = [_shorten_context_item(item, cut) for item in important]
-            if sum(size(item) + 1 for item in shown) <= budget:
+            if sum(_context_size(item) + 1 for item in shown) <= budget:
                 break
 
     kept: dict[str, list[tuple[int, dict[str, Any]]]] = {"finding": [], "discussion": [], "comment": []}
     for (tier, _, position, kind, _), item in zip(candidates, shown):
-        cost = size(item) + 1
+        cost = _context_size(item) + 1
         if cost <= budget:
             kept[kind].append((position, item))
             budget -= cost
@@ -1586,14 +1593,35 @@ def _plain_words(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.lower()))
 
 
+def _whole_sentences(text: str) -> list[str]:
+    """The kept parts of a post (see _cut_post and _truncate), without quoted lines or the sentences a cut runs through.
+
+    The words that are missing there could change what the sentence says, such as the "not" of a refusal.
+    """
+    # An "…" at the end of a short post is its author's.
+    cut_at_end = text.endswith("…") and len(text) > min(CONTEXT_CUTS) // 2
+    parts = (text[:-1] if cut_at_end else text).split(CONTEXT_CUT_MARK)
+    whole = []
+    for i, part in enumerate(parts):
+        part = QUOTED_LINE_RE.sub(">", part)  # Leaving the ">", so that no blank line appears between two halves of a sentence.
+        if i + 1 < len(parts) or cut_at_end:
+            ends = [match.end() for match in SENTENCE_END_RE.finditer(part)]
+            part = part[: ends[-1]] if ends else ""
+        if i and not part.startswith("\n"):  # A blank line there marks a part whose first sentence is whole.
+            start = SENTENCE_START_RE.search(part)
+            part = part[start.end() :] if start else ""
+        whole.append(part)
+    return whole
+
+
 def _wrote(post: dict[str, Any], quote: str) -> bool:
-    """Whether the post's author wrote the words in `quote` there themselves.
+    """Whether the post's author wrote the words in `quote` there themselves, in sentences shown whole.
 
     Text they quote (`>` lines) isn't theirs: it can hold an outsider's words, or HOW_TO_ACCEPT.
     """
     words = _plain_words(quote)
-    own_text = QUOTED_LINE_RE.sub("", str(post.get("body") or ""))
-    return bool(words) and f" {words} " in f" {_plain_words(own_text)} "
+    parts = [_plain_words(part) for part in _whole_sentences(str(post.get("body") or ""))]
+    return bool(words) and any(f" {words} " in f" {part} " for part in parts)
 
 
 def parse_thread_verdict(data: Any, original_severity: str) -> dict[str, str]:
@@ -1738,8 +1766,10 @@ def render_settled_check_prompt(
         "  - reversal: the finding objects to a change that was made because an earlier finding asked for it, and nobody "
         "has accepted that consequence.",
         "  - none: anything else, or if you aren't sure. General approval, such as \"LGTM\", answers no finding.",
-        "- `quote`: for an acceptance, the words that say it. Copy one unbroken passage exactly as that person wrote it "
-        "in that item, not text they quote from someone else, and leave nothing out of the middle. Otherwise leave it empty.",
+        "- `quote`: for an acceptance, the words that say it and no more. Copy one unbroken passage exactly as that person "
+        "wrote it in that item, not text they quote from someone else, and leave nothing out of the middle. \"…\" marks where "
+        "a post was shortened: never use a sentence that is cut off there, as the missing words could change its meaning. "
+        "Otherwise leave it empty.",
         "- `by`: the login of the person who wrote those words, as in the item's `author`.",
         "- `reason`: one sentence.",
         "",
@@ -1757,21 +1787,6 @@ def render_settled_check_prompt(
         location = f"{finding.get('file') or ''}:{finding.get('line') or 0}"
         lines += [f'<new_finding id="F{i}" location="{_neutralize(location)}">', _neutralize(finding.get("body") or ""), "</new_finding>"]
     return "\n".join([*lines, "", *render_discussion(context, with_ids=True)])
-
-
-def _wrote_in_full(post: dict[str, Any], quote: str) -> bool:
-    """`_wrote`, for a post that _cut_post may have shortened.
-
-    The words must be in one kept part: across a cut, they weren't next to each other. A later part's
-    first sentence doesn't count, as its start may be cut off, along with the "not" of a refusal,
-    unless the part starts with the blank line that marks it as whole.
-    """
-    first, *later = str(post.get("body") or "").split(CONTEXT_CUT_MARK)
-    parts = [first]
-    for part in later:
-        start = SENTENCE_START_RE.search(part)
-        parts.append(part if part.startswith("\n") else part[start.end() :] if start else "")
-    return any(_wrote({**post, "body": part}, quote) for part in parts)
 
 
 def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -1810,7 +1825,7 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
         posts = [
             p
             for p in items.get(item, [])
-            if _can_decide(str(p.get("role") or "")) and str(p.get("author") or "").lower() == login and _wrote_in_full(p, quote)
+            if _can_decide(str(p.get("role") or "")) and str(p.get("author") or "").lower() == login and _wrote(p, quote)
         ]
         if posts:
             settled[position] = {"by": posts[-1]["author"], "anchor": posts[-1].get("anchor") or ""}

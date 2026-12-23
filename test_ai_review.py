@@ -1475,7 +1475,7 @@ class ReviewContextTests(unittest.TestCase):
             issue_comments_raw=issue_comments,
             max_chars=7000,
         )
-        self.assertLessEqual(len(json.dumps(context, separators=(",", ":"))), 7000)
+        self.assertLessEqual(ai_review._context_size(context), 7000)
         self.assertEqual([f["title"] for f in context["findings"]], ["Answered blocker", "Open blocker"])
         # The decision survives although it is oldest; leftover room goes to the newest chatter, in order.
         self.assertEqual(
@@ -1494,7 +1494,7 @@ class ReviewContextTests(unittest.TestCase):
             issue_comments_raw=list(comments),
             max_chars=max_chars,
         )
-        self.assertLessEqual(len(json.dumps(context, separators=(",", ":"))), max_chars)
+        self.assertLessEqual(ai_review._context_size(context), max_chars)
         self.assertGreater(context["omitted"], 0)
         self.assertEqual(context["description"]["body"], "Adds retries.")
         return context
@@ -1598,8 +1598,18 @@ class ReviewContextTests(unittest.TestCase):
             context = self._limited_context(threads, max_chars=max_chars)
             self.assertEqual([f["title"] for f in context["findings"]], ["Race"] * 5)
             # One step less shortening, 20 characters off each reply, wouldn't have fitted.
-            self.assertGreater(len(json.dumps(context, separators=(",", ":"))), max_chars - 5 * 20 - 5)
+            self.assertGreater(ai_review._context_size(context), max_chars - 5 * 20 - 5)
             self.assertLess(len(context["findings"][0]["replies"][0]["body"]), longest)
+
+    def test_context_limit_leaves_out_the_anchors(self):
+        comments = [
+            {"id": 5000000000 + i, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": "Hm.", "created_at": f"2026-12-01T00:00:{i:02}Z"}
+            for i in range(60)
+        ]
+        context = self._limited_context([], comments=comments, max_chars=2000)
+        total = len(json.dumps(context, separators=(",", ":")))
+        self.assertTrue(2000 < total < 4000, total)  # More than the limit with them, but never twice as much.
+        self.assertGreater(ai_review._context_size(context) + ai_review._context_size(context["comments"][0]) + 1, 2000 - 16)
 
     def test_shortened_replies_keep_only_their_authors_own_decisions(self):
         long = "y" * 1500
@@ -3218,6 +3228,8 @@ class RealClaudeCliTests(unittest.TestCase):
                 self.assertEqual(ai_review.main([*args, "--output", f"{tmp}/result.json", "--diff-lines", f"{tmp}/diff.json"]), 0)
             [finding] = json.loads(Path(tmp, "result.json").read_text())["findings"]
         review, check = map(self._prompt, server.requests)
+        for item_id in ('id="F1"', 'id="D"', "[T1]", "[H1]", 'id="C1"'):  # The ids it answers with.
+            self.assertIn(item_id, check)
         self.assertIn("Startup dies without a config.", check)
         for what, text in said.items():
             with self.subTest(what):
@@ -3443,29 +3455,52 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                     result = self._push(self._fixture(replies), [answers])
                     self.assertEqual((result["rechecks"], result["gate"]), ([], gate))
 
-    def test_words_in_a_shortened_post_count_only_where_nothing_around_them_was_cut(self):
-        notes, no = "Notes. " * 60, f"There is no way that, after {'all the trouble ' * 8}last time, we would be accepting this risk."
-        around_a_quote = f"{notes[:189]}Yes, we are reading this:\n\n> {notes}\n\nAccepting this risk is wrong."
+    def test_words_in_a_shortened_post_count_only_in_sentences_shown_whole(self):
+        notes, yes = "Notes. " * 60, "We are accepting this risk"
         late = "accepting this risk on a service that they have to look after"
-        for name, text, quote, settled in (
-            ("a whole sentence", f"{notes}OK. We are accepting this risk.{notes}", "We are accepting this risk", True),
-            ("a whole sentence after a bold one", f"{notes}\n- **{'Crash on start, ' * 5}again (P1).** We are accepting this risk.", "We are accepting this risk", True),
-            ("a sentence right after a quote", f"> {notes}\n\nWe are accepting this risk.", "We are accepting this risk", True),
-            *(
-                (f"a refusal without its start, after {end!r}", f"{notes}There is no way that the people who get paged for this at night,{end}would be {late}.{notes}", late, False)
-                for end in ("\n", " e.g. Bob, ", " i.e. Bob, ", " well... Bob ")
-            ),
-            ("a refusal without its start", f"{notes}{no}{notes}", "we would be accepting this risk", False),
-            ("words on both sides of a cut", around_a_quote, "we are accepting this risk", False),
-        ):
+        no = f"There is no way that the people who get paged for this at night,{{}}would be {late}."
+        bad_idea = "Accepting this risk while customers can still get two invoices for one order is not something I'm willing to do."
+        either = "I don't want us to do either of these two things just so that we can make the date that we promised"
+        whole = {
+            "a sentence": f"{notes}OK. {yes}.{notes}",
+            "after a bold one": f"{notes}\n- **{'Crash on start, ' * 5}again (P1).** {yes}.\n- **{'Slow start, ' * 9}**",
+            "right after a quote": f"> {notes}\n\n{yes}.",
+            "the last words shown": f"{notes}{yes}{' really' * 8} ok. {notes}",
+            "a paragraph without a full stop": f"{notes[:119]}\n\n{yes}\n\n{notes}",
+        }
+        cut = {
+            **{f"no start, after {end!r}": (f"{notes}{no.format(end)}{notes}", late) for end in ("\n", " e.g. Bob, ", " i.e. Bob, ", " well... Bob ")},
+            "no end, later on": (f"{notes}{bad_idea} {notes}", "Accepting this risk while customers can still get two"),
+            "no end, at the first cut": (f"{notes[:140]}{bad_idea} {notes}", "Accepting this risk while customers can still get two"),
+            "no introduction to a list": (f"{notes}{either}:\n1. accept this risk and hope\n2. ship it without a fix\n{notes}", "accept this risk and hope"),
+            "no introduction to a paragraph": (f"{notes}{either}:\n\nAccept this risk and hope.\n\n{notes}", "Accept this risk and hope"),
+            "a list still to come": (f"{notes[:119]}Accepting this risk is fine only after:\n\n- {'a very long condition ' * 9}. {notes}", "Accepting this risk is fine"),
+            "quoted, after a cut": (f"{notes}{'and so on ' * 8}the risk here is real\n> They said no. We accept this risk. They meant it.\nI disagree. {notes}", "We accept this risk"),
+            "around a quote, after a cut": (f"{notes}{either} is, given the risk,\n> as they say\nto accept this risk. {notes}", "to accept this risk"),
+            "on both sides of a cut": (f"{notes[:182]}That's who we are.\n\n> {notes}\n\nAccepting this risk is wrong.", yes),
+        }
+        for name, (text, quote) in {**{name: (text, yes) for name, text in whole.items()}, **cut}.items():
             with self.subTest(name):
-                short = ai_review._cut_post({"author": "alice", "role": "member", "body": text}, 200)
-                self.assertIn(ai_review.CONTEXT_CUT_MARK, short["body"])
-                self.assertNotIn("There is no way", short["body"])
-                context = {"findings": [], "discussions": [], "comments": [short]}
+                post = {"author": "alice", "role": "member", "body": text}
+                context = {"findings": [], "discussions": [], "comments": [ai_review._cut_post(post, 200)]}
+                self.assertIn(ai_review._plain_words(quote)[-12:], ai_review._plain_words(context["comments"][0]["body"]))
                 with mock.patch("builtins.print"):
                     found = ai_review.settle_findings({"findings": [self._answer(same_as="C1", quote=quote)]}, self.AGAIN, context)
-                self.assertEqual(0 in found, settled)
+                self.assertEqual(0 in found, name in whole)
+
+    def test_acceptance_cut_off_at_the_length_limit_settles_nothing(self):
+        condition = "Accepting this risk is only OK once the retry is idempotent, and it isn't yet, so please fix it."
+        body = "Notes. " * 278 + condition  # The 2,000-character limit for a post falls inside the condition.
+        fixture = self._fixture([("alice", "User", "MEMBER", body)])
+        answers = {"findings": [self._answer(f"F{i}", quote="Accepting this risk is only OK") for i in (1, 2)]}
+        self.assertEqual(self._push(fixture, [answers])["gate"], "failure")
+        # The same for the re-check of that reply.
+        [item] = ai_review.pending_thread_checks(threads=fixture["threads"], app_login=APP_BOT, pr_author="joshsny", repo_private=False)["claude"]
+        check = {"response": "acceptance", "acceptance_quote": "Accepting this risk is only OK", "accepted_by": "alice", "verdict": "withdraw", "severity": "P1", "reply": "OK."}
+        with self.assertRaises(ai_review.UnconfirmedAcceptance):
+            ai_review.settle_thread_check(check, item)
+        # An "…" that ends a short reply is its author's own.
+        self.assertTrue(ai_review._wrote({"body": "Fine, accepting this risk…"}, "accepting this risk"))
 
     def test_no_second_call_without_findings_or_anyone_who_could_have_settled_them(self):
         accepted = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])

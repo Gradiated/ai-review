@@ -125,6 +125,7 @@ THREAD_VERDICTS = ("withdraw", "keep")
 # What the replies amount to. The model picks one; only a confirmed "acceptance" settles a finding.
 THREAD_RESPONSES = ("acceptance", "claimed_fix", "dispute", "unclear")
 HOW_TO_ACCEPT = 'To accept this as it is, reply "accepting this risk".'
+NEEDS_MAINTAINER = "This needs a maintainer: they can comment `@gradiated-review` for a new review, or accept the finding."
 THREAD_CHECKS_MAX_PER_REVIEWER = 4
 THREAD_CHECKS_MAX_CHARS = 40000  # Per reviewer; passed between jobs via an env var.
 # Only Codex uses the CLI output schema. Claude receives its own scale in the prompt.
@@ -1487,8 +1488,17 @@ def leave_standing(item: dict[str, Any], reply: str) -> dict[str, Any]:
     return {**standing, "reply": reply}
 
 
+def _still_blocks(item: dict[str, Any]) -> bool:
+    """Whether the finding holds up the gate as its latest re-check, if any, left it."""
+    standing = leave_standing(item, "")
+    return standing["verdict"] == "keep" and standing["severity"] in BLOCKING_SEVERITIES
+
+
 def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     """The outcome of re-checking `item`. The model's verdict decides it unless it read an acceptance.
+
+    A blocking finding is held where it stands, whatever the model answered, until someone who can
+    decide replies or resolves the thread. A reply an earlier re-check answered doesn't count.
 
     An acceptance is decided here: the words the model copied must be in a reply by the person it
     named, who must be able to decide. Text they quote (`>` lines) isn't theirs: it can hold an
@@ -1497,8 +1507,10 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     response = str((data.get("response") if isinstance(data, dict) else "") or "").strip().lower()
     if response not in THREAD_RESPONSES:
         raise ReviewParseError(f"Thread re-check returned an unknown response: {response!r}")
+    held = _still_blocks(item) and not item.get("decider_waiting") and not item.get("resolved_trusted")
     if response != "acceptance":
-        return parse_thread_verdict(data, item["severity"])
+        check = parse_thread_verdict(data, item["severity"])
+        return leave_standing(item, f"{check['reply']}\n\n{NEEDS_MAINTAINER}") if held else check
     login = str(data.get("accepted_by") or "").strip().lstrip("@").lower()
     words = _plain_words(str(data.get("acceptance_quote") or ""))
     posts = item.get("posts") or []
@@ -1512,14 +1524,13 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
 
     roles = [str(post.get("role") or "") for post in posts]
     accepted = [post for post, role in zip(posts, roles) if _can_decide(role) and by_them(post) and has_words(post)]
-    if accepted:
+    if accepted and not held:
         reply = f"{accepted[-1]['author']} accepted this finding as it is, which settles it."
         return {"verdict": "withdraw", "severity": item["severity"], "reply": reply, "accepted": True}
     if not item.get("decider_waiting"):
         # Only an outside contributor has written since the last re-check.
-        return leave_standing(
-            item, "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
-        )
+        reply = "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
+        return leave_standing(item, f"{reply}\n\n{NEEDS_MAINTAINER}" if held else reply)
     if any(role != "AI reviewer" and not _can_decide(role) for role in roles):
         # It may be the outside contributor's reply. Answering that would mark the other one as answered, unread.
         raise ReviewParseError(f"Thread re-check named {login!r} as accepting, but someone who can decide awaits an answer.")
@@ -2446,16 +2457,14 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                 break
         # Someone may well have accepted it, so if it still blocks, say what would settle it. If it
         # doesn't, the reply waits for the next run, as it may be an objection the model misread.
-        standing = leave_standing(
-            item, "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
-        )
-        still_blocks = standing["verdict"] == "keep" and standing["severity"] in BLOCKING_SEVERITIES
-        if unconfirmed and still_blocks and not item.get("resolved_trusted"):
+        if unconfirmed and _still_blocks(item) and not item.get("resolved_trusted"):
             return {
                 "finding_id": item["finding_id"],
                 "seen": item["seen"],
                 "original_severity": item["severity"],
-                **standing,
+                **leave_standing(
+                    item, "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
+                ),
             }
         return {"finding_id": item["finding_id"], "error": str(last_err)}
 

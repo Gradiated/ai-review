@@ -125,10 +125,11 @@ THREAD_VERDICTS = ("withdraw", "keep")
 # What the replies amount to. The model picks one; only a confirmed "acceptance" settles a finding.
 THREAD_RESPONSES = ("acceptance", "claimed_fix", "dispute", "unclear")
 HOW_TO_ACCEPT = 'To accept this as it is, reply "accepting this risk".'
-# Accepting takes the comment too: a reply on a fork PR doesn't start a re-check.
-NEEDS_MAINTAINER = (
-    "needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, "
-    "or accept the finding and then comment that."
+# "If": a clean review may have cleared the finding already. Accepting takes the comment too, as a
+# reply on a fork PR doesn't start a re-check.
+MAINTAINER_OPTIONS = (
+    "If it still blocks merging, a maintainer can comment `@gradiated-review` on the pull request for a new review, "
+    "or accept the finding here and then comment `@gradiated-review`."
 )
 THREAD_CHECKS_MAX_PER_REVIEWER = 4
 THREAD_CHECKS_MAX_CHARS = 40000  # Per reviewer; passed between jobs via an env var.
@@ -1541,23 +1542,22 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     """The outcome of re-checking `item`: what the model's answer makes of it, unless the finding is held.
 
     A blocking finding is held where it stands, whatever the model answered, until someone who can
-    decide replies or resolves the thread. A reply an earlier re-check answered doesn't count. The
-    outcome's `held` then says what clearing it takes, and `unheld` is the outcome without the hold.
+    decide replies. A reply an earlier re-check answered doesn't count. The outcome's `held` then
+    says what a maintainer can do, and `unheld` is the outcome without the hold, which counts if the
+    thread turns out to be resolved by someone who can decide (see cmd_post_thread_replies).
     Raises what _read_thread_check raises.
     """
     check = _read_thread_check(data, item)
-    if not _still_blocks(item) or item.get("decider_waiting") or item.get("resolved_trusted"):
+    if not _still_blocks(item) or item.get("decider_waiting"):
         return check
     standing = leave_standing(item, check["reply"])
+    held = MAINTAINER_OPTIONS
     if check.get("accepted"):
         standing["reply"] = "An earlier re-check already answered that acceptance, so it has to be repeated to count."
-        held = f"Clearing this finding {NEEDS_MAINTAINER}"
     elif check["verdict"] == "withdraw":
-        held = f"I would withdraw this finding, but that {NEEDS_MAINTAINER}"
+        held = f"I would withdraw this finding. {held}"
     elif check["severity"] > standing["severity"]:  # "P0" < "P1" < ...: a higher string is less severe.
-        held = f"I would lower this finding to {check['severity']}, but that {NEEDS_MAINTAINER}"
-    else:
-        held = f"Clearing this finding {NEEDS_MAINTAINER}"
+        held = f"I would lower this finding to {check['severity']}. {held}"
     return {**standing, "held": held, "unheld": check}
 
 
@@ -1565,8 +1565,8 @@ def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[s
     label = REVIEWER_LABELS[reviewer]
     original = check["original_severity"]
     accepted = bool(check.get("accepted"))
-    if check.get("cleared"):
-        outcome = "This no longer blocks merging: a later clean review cleared it."
+    if check.get("held"):
+        outcome = f"Unchanged ({check['severity']})."
     elif check["verdict"] == "withdraw":
         outcome = "Accepted." if accepted else "Withdrawn."
     elif check["severity"] == original:
@@ -1584,7 +1584,7 @@ def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[s
         accepted=accepted,
     )
     parts = [f"**{label} re-check (`{model}`) on `{commit[:7]}`:** {outcome}", check["reply"]]
-    if check["verdict"] == "keep" and check["severity"] in BLOCKING_SEVERITIES and not check.get("cleared"):
+    if check["verdict"] == "keep" and check["severity"] in BLOCKING_SEVERITIES:
         parts += [check["held"], HOW_TO_ACCEPT] if check.get("held") else [HOW_TO_ACCEPT]
     return "\n\n".join([*parts, marker])
 
@@ -2558,27 +2558,6 @@ def record_silent_recheck(
     return True
 
 
-def reviewer_passes(*, repo: str, pr: str, token: str, app_slug: str, head_sha: str, reviewer: str, resolved: set[int]) -> bool:
-    """Whether the gate counts a clean review by `reviewer` after its last blocking one. False if that can't be read."""
-    try:
-        commits, reviews, comments = (
-            gh_api(f"repos/{repo}/pulls/{pr}/{kind}", token=token, paginate=True) or [] for kind in ("commits", "reviews", "comments")
-        )
-    except (RuntimeError, ValueError) as exc:
-        print(f"Could not read the reviews, so held findings are answered as still blocking: {exc}", file=sys.stderr)
-        return False
-    state = evaluate_pr_state(
-        commits_newest_first=[c["sha"] for c in reversed(commits)],
-        head_sha=head_sha,
-        app_login=f"{app_slug}[bot]",
-        reviews=normalize_reviews(reviews),
-        inline_comments=normalize_inline_comments(comments),
-        job_results={},
-        resolved_comment_ids=resolved,
-    )
-    return state["passing_commit"][reviewer] is not None and state["fix_reviewed"][reviewer]
-
-
 def cmd_post_thread_replies(args: argparse.Namespace) -> int:
     repo = os.environ["REPO"]
     pr = os.environ["PR"]
@@ -2616,9 +2595,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         print(f"Could not read the review threads, so every re-check is answered with a reply: {exc}", file=sys.stderr)
     failures = 0
     posted = 0
-    passes: bool | None = None
-    # Held findings go last: this run's own review, posted before this, or its other answers may have cleared them.
-    for check in sorted(data.get("checks") or [], key=lambda c: bool(c.get("held"))):
+    for check in data.get("checks") or []:
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
             continue  # Left unanswered, so the next run picks the thread up again.
@@ -2628,7 +2605,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
             print(f"Re-check of finding {finding_id} has no valid `seen` comment id; not answering.", file=sys.stderr)
             continue
         if check.get("held") and finding_id in resolved_by_person:
-            check = {**check, **check["unheld"], "held": ""}  # Someone who can decide resolved it during this run.
+            check = {**check, **check["unheld"], "held": ""}  # Someone who can decide resolved the thread.
         # An overlapping run (e.g. an `@gradiated-review` one) answered these replies on this
         # commit, or newer ones on any commit, so this answer adds nothing or is already stale.
         if any(_already_settled(check, commit, s, c) for c, s in answered.get(finding_id, [])):
@@ -2645,14 +2622,6 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
                 failures += 1
                 print(f"Could not record the re-check of finding {finding_id}: {exc}", file=sys.stderr)
             continue
-        if check.get("held"):
-            if passes is None:
-                passes = reviewer_passes(
-                    repo=repo, pr=pr, token=token, app_slug=os.environ.get("APP_SLUG", ""), head_sha=head,
-                    reviewer=reviewer, resolved=resolved_by_person,
-                )
-            # Only the text changes. The marker keeps the finding, so it blocks again if that review's commit is dropped.
-            check = {**check, "cleared": passes}
         body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=commit, check=check)
         try:
             gh_api(
@@ -3125,21 +3094,6 @@ def cmd_post_review(args: argparse.Namespace) -> int:
     return 0
 
 
-def normalize_reviews(reviews_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """PR reviews (REST, chronological) in the shape `evaluate_pr_state` expects."""
-    return [
-        {
-            "id": r.get("id"),
-            "login": (r.get("user") or {}).get("login"),
-            "state": r.get("state"),
-            "commit_id": r.get("commit_id"),
-            "body": r.get("body") or "",
-            "html_url": r.get("html_url") or "",
-        }
-        for r in reviews_raw
-    ]
-
-
 def normalize_inline_comments(comments_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """PR review comments (REST, ascending by id) in the shape `evaluate_pr_state` expects."""
     return [
@@ -3435,7 +3389,17 @@ def cmd_evaluate_gate(_args: argparse.Namespace) -> int:
     commits_newest_first = [c["sha"] for c in reversed(commits_raw)]
 
     reviews_raw = gh_api(f"repos/{repo}/pulls/{pr}/reviews", token=token, paginate=True) or []
-    reviews = normalize_reviews(reviews_raw)
+    reviews = [
+        {
+            "id": r.get("id"),
+            "login": (r.get("user") or {}).get("login"),
+            "state": r.get("state"),
+            "commit_id": r.get("commit_id"),
+            "body": r.get("body") or "",
+            "html_url": r.get("html_url") or "",
+        }
+        for r in reviews_raw
+    ]
 
     comments_raw = gh_api(f"repos/{repo}/pulls/{pr}/comments", token=token, paginate=True) or []
     inline_comments = normalize_inline_comments(comments_raw)

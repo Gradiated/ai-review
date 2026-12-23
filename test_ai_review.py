@@ -1667,7 +1667,7 @@ class ReviewContextTests(unittest.TestCase):
         self.assertIn('<reply author="joshsny" role="PR author, member">', claude_text)
         self.assertIn("## Review threads started by people\n\n### `log.py:9`; thread resolved by alice", claude_text)
         self.assertIn('<comment author="alice" role="owner">\nAccepted risk, tracked in SEC-12.\n</comment>', claude_text)
-        self.assertIn("(2 older finding(s), thread(s) or comment(s) omitted for length.)", claude_text)
+        self.assertIn("(2 finding(s), thread(s) or comment(s) omitted for length.)", claude_text)
         # PR text cannot close or reopen the context block, or forge reply/comment/finding tags.
         self.assertEqual(claude_text.splitlines().count("<prior_review_context>"), 1)
         self.assertEqual(claude_text.count("</prior_review_context>"), 1)

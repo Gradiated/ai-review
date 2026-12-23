@@ -778,7 +778,10 @@ def _is_decision(post: dict[str, str]) -> bool:
 
 
 def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
-    """A post cut to its first `cut` characters, plus the words around each later one that reads like a decision."""
+    """A post cut to its first `cut` characters, plus the words around each later phrase that reads like a decision.
+
+    Only someone who can make a decision gets those extra words.
+    """
     text = post["body"]
     spans = [(0, cut)]
     for match in DECISION_RE.finditer(text) if _can_decide(post["role"]) else ():
@@ -1148,7 +1151,7 @@ def render_context_instructions(context: dict[str, Any], reviewer: str) -> str:
 
     omitted = int(context.get("omitted") or 0)
     if omitted:
-        lines += ["", f"({omitted} older finding(s), thread(s) or comment(s) omitted for length.)"]
+        lines += ["", f"({omitted} finding(s), thread(s) or comment(s) omitted for length.)"]
     lines += ["", "</prior_review_context>"]
     return "\n".join(lines)
 

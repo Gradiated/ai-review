@@ -2245,24 +2245,21 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         self.assertIn(ai_review.HOW_TO_ACCEPT, answer)
         self.assertEqual(state, "failure")
         refused = "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
-        self.assertEqual(answer.split("\n\n")[1:-1], [refused, self.NEEDS_MAINTAINER, ai_review.HOW_TO_ACCEPT])
+        clearing = f"Clearing this finding {self.NEEDS_MAINTAINER}"
+        self.assertEqual(answer.split("\n\n")[1:-1], [refused, clearing, ai_review.HOW_TO_ACCEPT])
         # Naming a member whose reply was already answered is refused too, but not as if they couldn't accept.
         answer, state = self._recheck("P1", [refusal, kept, outsider], self._model(quote="accepting this risk", by="alice"), **fork)
-        repeat = "An earlier re-check already answered alice's reply, so accepting this finding takes a new one."
-        self.assertEqual(answer.split("\n\n")[1:-1], [repeat, self.NEEDS_MAINTAINER, ai_review.HOW_TO_ACCEPT])
+        repeat = "An earlier re-check already answered that acceptance, so it has to be repeated to count."
+        self.assertEqual(answer.split("\n\n")[1:-1], [repeat, clearing, ai_review.HOW_TO_ACCEPT])
         self.assertEqual(state, "failure")
         # A finding that doesn't block needs no maintainer.
-        advisory = self._pending("P2", [outsider])
-        self.assertEqual(ai_review.settle_thread_check(model, advisory)["reply"], refused)
+        self.assertEqual(ai_review.settle_thread_check(model, self._pending("P2", [outsider])), {"verdict": "keep", "severity": "P2", "reply": refused})
         # In a private repository everyone who can comment can accept.
         self.assertEqual(self._recheck("P1", [outsider], model, **fork, private=True)[1], "success")
 
     FORK = {"author": "someone", "author_association": "CONTRIBUTOR", "head_repo": "someone/gradiated", "roles": {"someone": "read"}}
     EXPLAINS = ("someone", "User", "CONTRIBUTOR", "load() exits first, so cfg is never None.")
-    NEEDS_MAINTAINER = (
-        "This needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, "
-        "which clears the finding if it's clean, or accept the finding."
-    )
+    NEEDS_MAINTAINER = "needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, or accept the finding."
 
     def _clearing_answers(self, severity) -> list[dict]:
         """Model answers that would clear a finding: every label but an acceptance, withdrawn or lowered to P2."""
@@ -2282,15 +2279,20 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
     def test_blocker_is_held_when_only_an_outside_contributor_replied(self):
         for severity in ("P0", "P1"):
             item = self._pending(severity, [self.EXPLAINS])
-            held = {"verdict": "keep", "severity": severity, "reply": f"{self.ARGUMENT}\n\n{self.NEEDS_MAINTAINER}"}
+            withdraw, lower = f"I would withdraw this finding, but that {self.NEEDS_MAINTAINER}", f"I would lower this finding to P2, but that {self.NEEDS_MAINTAINER}"
             for model in self._clearing_answers(severity):
                 with self.subTest(severity=severity, model=model):
-                    self.assertEqual(ai_review.settle_thread_check(model, item), held)
-            # They all end the same way, so one of them shows what the thread and the gate then say.
-            answer, state = self._recheck(severity, [self.EXPLAINS], model, **self.FORK)
-            self.assertIn(f":** Still stands ({severity}).\n\n", answer)
-            self.assertEqual(answer.split("\n\n")[1:-1], [self.ARGUMENT, self.NEEDS_MAINTAINER, 'To accept this as it is, reply "accepting this risk".'])
-            self.assertEqual(state, "failure")
+                    held = {"held": withdraw if model["verdict"] == "withdraw" else lower}
+                    self.assertEqual(ai_review.settle_thread_check(model, item), {"verdict": "keep", "severity": severity, "reply": self.ARGUMENT, **held})
+            # The finding ends up the same each time, and the gate goes by that alone, so one of each verdict shows the rest.
+            for model, conclusion in zip(self._clearing_answers(severity), (withdraw, lower)):
+                answer, state = self._recheck(severity, [self.EXPLAINS], model, **self.FORK)
+                self.assertIn(f":** Still stands ({severity}).\n\n", answer)
+                self.assertEqual(answer.split("\n\n")[1:-1], [self.ARGUMENT, conclusion, 'To accept this as it is, reply "accepting this risk".'])
+                self.assertEqual(state, "failure")
+        # A model that would keep it too has nothing to add.
+        check = ai_review.settle_thread_check(self._model("dispute"), item)
+        self.assertEqual((check["severity"], check["held"]), ("P1", f"Clearing this finding {self.NEEDS_MAINTAINER}"))
         # It's held where a member's reply left it, and an answer the re-check can't use is still an error.
         lowered = self._recheck_reply(verdict="keep", severity="P1", original_severity="P0", seen=1001)
         item = self._pending("P0", [("alice", "User", "MEMBER", "Only staging."), lowered, self.EXPLAINS])
@@ -2342,6 +2344,42 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
                 held["reviews"].append(make_marker_review(review_id=3, reviewer="claude", commit=HEAD))
                 _, gate = self._run_cmd(["evaluate-gate"], held)
                 self.assertEqual(gate[0]["state"], "success")
+
+    def test_held_blockers_answer_says_when_it_is_already_cleared(self):
+        # The finding was raised on MID. Its author pushed HEAD and says that fixes it.
+        fixture = self._fixture("P1", [("someone", "User", "CONTRIBUTOR", "Fixed in the last commit.")], **self.FORK)
+        fixture["reviews"][0] = make_marker_review(review_id=1, reviewer="claude", commit=MID, blocking_count=1, finding_count=1)
+        data = self._check(fixture, self._model("claimed_fix", verdict="withdraw"))
+        clean = make_marker_review(review_id=3, reviewer="claude", commit=HEAD)
+        resolved = {**fixture["threads"][0], "isResolved": True, "resolvedBy": {"login": "alice"}}
+        cleared = ":** This no longer blocks merging: a clean review or a maintainer has cleared it."
+        for name, change in (
+            ("a clean review, posted just before the answer", {"reviews": [*fixture["reviews"], clean]}),
+            ("resolved by a maintainer during the re-check", {"threads": [resolved]}),
+        ):
+            with self.subTest(name):
+                [write] = self._post({**fixture, **change}, data)
+                self.assertEqual(write["kind"], "reply")
+                answer = write["json"]["body"]
+                self.assertIn(cleared, answer)
+                self.assertEqual(answer.split("\n\n")[1:-1], [self.ARGUMENT])
+                marker = ai_review.parse_thread_marker(answer)
+                self.assertEqual((marker["verdict"], marker["severity"]), ("keep", "P1"))
+                after = self._fixture("P1", [("someone", "User", "CONTRIBUTOR", "Fixed."), (APP, "Bot", "NONE", answer)], **self.FORK)
+                after.update({"reviews": fixture["reviews"], **change})
+                self.assertEqual(self._run_cmd(["evaluate-gate"], after)[1][0]["state"], "success")
+        # A resolved thread clears its own finding, even while the reviewer has another one open.
+        two = make_marker_review(review_id=1, reviewer="claude", commit=MID, blocking_count=2, finding_count=2)
+        [write] = self._post({**fixture, "threads": [resolved], "reviews": [two, *fixture["reviews"][1:]]}, data)
+        self.assertIn(cleared, write["json"]["body"])
+        # Only the review cleared it, so with that commit dropped from the PR, the finding blocks again.
+        after.update(reviews=[*fixture["reviews"], clean], threads=fixture["threads"], head=MID, commits=[OLD, MID])
+        self.assertEqual(self._run_cmd(["evaluate-gate"], after)[1][0]["state"], "failure")
+        # Without either, or if the reviews can't be read, it still needs a maintainer.
+        [write] = self._post(fixture, data)
+        self.assertIn(self.NEEDS_MAINTAINER, write["json"]["body"])
+        with mock.patch.object(ai_review, "gh_api", side_effect=RuntimeError("HTTP 502")), mock.patch("builtins.print"):
+            self.assertFalse(ai_review.reviewer_passes(repo="o/r", pr="1", token="t", app_slug=APP, head_sha=HEAD, reviewer="claude", resolved=set()))
 
     def test_members_unanswered_reply_is_judged_before_an_outsiders_acceptance_is_refused(self):
         fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}

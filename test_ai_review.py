@@ -2590,6 +2590,11 @@ class StubApi(http.server.BaseHTTPRequestHandler):
         ):
             self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
 
+    def do_CONNECT(self):
+        # Refuse in one write: the CLI hangs up once it has the status, so another write could fail and print a traceback.
+        self.send_response(502)
+        self.end_headers()
+
     def log_message(self, *args):
         pass
 

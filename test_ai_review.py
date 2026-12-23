@@ -1498,6 +1498,9 @@ class ReviewContextTests(unittest.TestCase):
         threads += [finding("Advisory", "codex", "P2") for _ in range(20)]
         comments = [comment(1, "Accepting the risk of stale reads.")]
         comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
+        # Small enough for any leftover space. An outside contributor can't make a decision here either.
+        comments.append({**comment(22, ""), "body": "Chatter."})
+        comments.append({**comment(23, ""), "user": {"login": "joshsny", "type": "User"}, "author_association": "NONE", "body": "Chatter: won't fix."})
         context = self._limited_context(threads, comments=comments, max_chars=max_chars)
         kept = [f["title"] for f in context["findings"]] + [c["body"].split()[0] for c in context["comments"]]
         self.assertEqual(context["omitted"], len(threads) + len(comments) - len(kept))
@@ -1529,7 +1532,7 @@ class ReviewContextTests(unittest.TestCase):
         standing = [member(f"Handled upstream. {long}"), self._codex_recheck("keep", reply=long), member(f"See above. {long}")]
 
         def settled(decision: str) -> list[tuple]:
-            return [member(f"Rare. {long[:1500]} So {decision}. {long[:300]}"), member(f"Thanks. {long}")]
+            return [member(f"Rare. {long[:900]} So {decision}. {long[:500]} It's a low risk. {long[:300]}"), member(f"Thanks. {long}")]
 
         decisions = ["we won't fix it", "ignore this", "leaving as is"] * 2
         threads = [finding(i, "Unanswered") for i in range(30)]
@@ -1552,7 +1555,7 @@ class ReviewContextTests(unittest.TestCase):
             self.assertTrue(latest.startswith("See above."))
         for f, words in zip(findings[36:], decisions):
             decision, latest = (r["body"] for r in f["replies"])
-            self.assertRegex(decision, rf"^Rare\. y+… y+ So {words}\. y+…$")
+            self.assertRegex(decision, rf"^Rare\. y+ … y+ So {words}\. y+ … y+ It's a low risk\. y+…$")
             self.assertTrue(latest.startswith("Thanks."))
         [discussion] = context["discussions"]
         self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "Unsure.", "By design.", "Thanks."])
@@ -1572,7 +1575,7 @@ class ReviewContextTests(unittest.TestCase):
         reviews = [{**self._summary_review(n, MID, finding(n, "Summary")), "submitted_at": day(n)} for n in range(1, 28, 3)]
         threads = [thread(n, "Unanswered") for n in range(2, 28, 3)]
         threads += [thread(n, "Standing", replies=[reply, self._codex_recheck("keep")]) for n in range(3, 28, 3)]
-        # These are newer and small, but a re-check or a person cleared them, or they're only talk.
+        # These are newer, but a re-check or a person has cleared them, or they aren't findings.
         threads += [
             thread(28, "Withdrawn", replies=[reply, self._codex_recheck("withdraw")]),
             thread(29, "Lowered", replies=[reply, self._codex_recheck("keep", "P2")]),

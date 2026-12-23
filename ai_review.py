@@ -112,6 +112,7 @@ CONTEXT_DESCRIPTION_MAX_CHARS = 4000
 CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
+CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
 # Posts that read like a decision about an issue are kept ahead of other posts when the context is trimmed.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing)?|risks?|won'?t fix|wontfix|not (?:going to|gonna) fix|intentional(?:ly)?|"
@@ -777,17 +778,21 @@ def _is_decision(post: dict[str, str]) -> bool:
 
 
 def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
-    """A post cut to `cut` characters. A decision further on than that is kept along with the start."""
+    """A post cut to its first `cut` characters, plus the words around each later one that reads like a decision."""
     text = post["body"]
-    decisions = list(DECISION_RE.finditer(text)) if _is_decision(post) else []
-    if len(text) > cut and decisions and decisions[-1].end() >= cut:
-        start = decisions[-1].start() - cut // 4
-        text = f"{_truncate(text, cut // 2)} {_truncate(text[start:], cut // 2 - 1)}"
-    return {**post, "body": _truncate(text, cut)}
+    spans = [(0, cut)]
+    for match in DECISION_RE.finditer(text) if _can_decide(post["role"]) else ():
+        start, end = match.start() - CONTEXT_DECISION_MARGIN, match.end() + CONTEXT_DECISION_MARGIN
+        if start <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    body = " … ".join(text[start:end].strip() for start, end in spans)
+    return {**post, "body": body if spans[-1][1] >= len(text) else f"{body}…"}
 
 
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
-    """A context item with each of its texts cut to `cut` characters."""
+    """A context item with every post shortened by _cut_post, and a finding's text cut to `cut` characters."""
     if "role" in item:
         return _cut_post(item, cut)
     key = "replies" if "replies" in item else "comments"
@@ -817,8 +822,9 @@ def build_review_context(
     The result is size-capped so it can be passed between jobs. The description comes first,
     then uncleared P0/P1 findings, answered or not, since a reviewer can't re-check one it isn't
     shown, then decisions (accepted risk, won't fix, follow-up...), then other answered findings,
-    then everything else, newest first. When all but the last group don't fit, they are shortened
-    (see CONTEXT_CUTS) before any of them is left out, and nothing from the last group is shown.
+    the newest of each first. If these don't fit, they are shortened (see CONTEXT_CUTS) before any
+    is left out, and nothing else is shown. Otherwise other comments and threads, then unanswered
+    advisory findings, fill the space that's left.
     """
     app_slug = _bare_login(app_login)
     # Everything there is to show, as (tier, date, position, kind, item). Lower tiers matter more.
@@ -828,7 +834,7 @@ def build_review_context(
         candidates.append((tier, date, len(candidates), kind, item))
 
     def post_tier(posts: list[dict[str, str]]) -> int:
-        return 2 if DECISION_RE.search(" ".join(post["body"] for post in posts)) else 4
+        return 2 if any(_is_decision(post) for post in posts) else 4
 
     for thread in threads:
         nodes = (thread.get("comments") or {}).get("nodes") or []

@@ -1492,7 +1492,7 @@ class ReviewContextTests(unittest.TestCase):
 
         threads = [finding("Unanswered", r, s) for r in ("codex", "claude") for s in ("P0", "P1") for _ in range(3)]
         threads += [finding("Accepted", "codex", "P2", [reply("Won't fix."), reply("Thanks.")]) for _ in range(3)]
-        threads += [finding("Accepted", "codex", "P1", [reply("Ignore this."), self._codex_recheck("withdraw", accepted=True)]) for _ in range(2)]
+        threads += [finding("Accepted", "codex", "P1", [reply("Not worth it."), self._codex_recheck("withdraw", accepted=True)]) for _ in range(2)]
         # An outside contributor can't make a decision, so this only counts as an answer.
         threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(25)]
         threads += [finding("Advisory", "codex", "P2") for _ in range(20)]
@@ -1508,12 +1508,13 @@ class ReviewContextTests(unittest.TestCase):
             self.assertEqual(self._kept_over_the_limit(max_chars)["Unanswered"], 12)
 
     def test_context_over_the_limit_keeps_answers_and_decisions_before_the_rest(self):
-        kept = self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS)
-        self.assertEqual([kept[k] for k in ("Unanswered", "Accepted", "Accepting", "Answered")], [12, 5, 1, 25])
-        # With room for only some of those, decisions come before other answers, and nothing below them gets in.
+        # These don't fit in full, so they're shortened and nothing else is shown.
+        matters = {"Unanswered": 12, "Accepted": 5, "Accepting": 1, "Answered": 25}
+        self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS), matters)
+        # With room for only some of those, decisions come before other answers.
         kept = self._kept_over_the_limit(14000)
-        self.assertEqual([kept[k] for k in ("Unanswered", "Accepted", "Accepting", "Advisory", "Chatter")], [12, 5, 1, 0, 0])
         self.assertIn(kept["Answered"], range(1, 25))
+        self.assertEqual(kept, {**matters, "Answered": kept["Answered"]})
 
     def test_context_over_the_limit_shortens_what_matters_before_leaving_it_out(self):
         def finding(i: int, kind: str, severity: str = "P1", **kwargs) -> dict:
@@ -1526,10 +1527,14 @@ class ReviewContextTests(unittest.TestCase):
 
         long = "y" * 1900
         standing = [member(f"Handled upstream. {long}"), self._codex_recheck("keep", reply=long), member(f"See above. {long}")]
-        settled = [member(f"Looking. {long}"), member(f"Rare. {long[:1500]} So we won't fix it. {long[:300]}"), member(f"Thanks. {long}")]
+
+        def settled(decision: str) -> list[tuple]:
+            return [member(f"Rare. {long[:1500]} So {decision}. {long[:300]}"), member(f"Thanks. {long}")]
+
+        decisions = ["we won't fix it", "ignore this", "leaving as is"] * 2
         threads = [finding(i, "Unanswered") for i in range(30)]
         threads += [finding(i, "Standing", replies=standing) for i in range(30, 36)]
-        threads += [finding(i, "Settled", "P2", replies=settled) for i in range(36, 42)]
+        threads += [finding(i, "Settled", "P2", replies=settled(decision)) for i, decision in enumerate(decisions, 36)]
         threads += [finding(i, "Advisory", "P3") for i in range(42, 60)]
         opened = {"first_author": "alice", "first_type": "User", "first_association": "MEMBER"}
         threads.append(make_thread(f"Is this safe? {long}", replies=[member(f"Unsure. {long}"), member(f"By design. {long}"), member("Thanks.")], **opened))
@@ -1539,17 +1544,18 @@ class ReviewContextTests(unittest.TestCase):
         self.assertEqual([f["title"].split()[0] for f in findings], ["Unanswered"] * 30 + ["Standing"] * 6 + ["Settled"] * 6)
         for i, f in enumerate(findings):
             self.assertEqual((f["location"], f["body"].split(" x")[0]), (f"app.py:{i + 1}", f"Cause {i}."))
-        # The replies that say where a finding stands are kept, with the words that say so.
+        # Every reply is kept, with the words that say where the finding stands.
         for f in findings[30:36]:
-            recheck, latest = (r["body"] for r in f["replies"])
+            explanation, recheck, latest = (r["body"] for r in f["replies"])
+            self.assertTrue(explanation.startswith("Handled upstream."))
             self.assertIn("Still stands (P1).", recheck)
             self.assertTrue(latest.startswith("See above."))
-        for f in findings[36:]:
+        for f, words in zip(findings[36:], decisions):
             decision, latest = (r["body"] for r in f["replies"])
-            self.assertRegex(decision, r"^Rare\. y+… y+ So we won't fix it\. y+…$")
+            self.assertRegex(decision, rf"^Rare\. y+… y+ So {words}\. y+…$")
             self.assertTrue(latest.startswith("Thanks."))
         [discussion] = context["discussions"]
-        self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "By design.", "Thanks."])
+        self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "Unsure.", "By design.", "Thanks."])
 
     def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
         def day(n: int) -> str:

@@ -116,7 +116,7 @@ CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what 
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing)?|risks?|won'?t fix|wontfix|not (?:going to|gonna) fix|intentional(?:ly)?|"
     r"by design|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|trade-?offs?|defer(?:red)?|"
-    r"separate PR|later PR|tracked|ticket)\b",
+    r"separate PR|later PR|tracked|ticket|ignor(?:e|ing) (?:this|it)|leav(?:e|ing)(?: this| it)? as[- ]is)\b",
     re.IGNORECASE,
 )
 # Thread re-checks: when someone replies on a finding, the reviewer that raised it re-checks
@@ -787,17 +787,11 @@ def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
 
 
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
-    """An item with its texts cut to `cut` characters and, in a thread, only the posts that say where it stands."""
+    """A context item with each of its texts cut to `cut` characters."""
     if "role" in item:
         return _cut_post(item, cut)
     key = "replies" if "replies" in item else "comments"
-    posts = item[key]
-    decisions = [i for i, post in enumerate(posts) if _is_decision(post)]
-    rechecks = [i for i, post in enumerate(posts) if post["role"] == "AI reviewer"]
-    keep = {*decisions[-1:], *rechecks[-1:], *range(len(posts))[-1:]}
-    if key == "comments":
-        keep.add(0)  # What the thread is about.
-    short = {**item, key: [_cut_post(posts[i], cut) for i in sorted(keep)]}
+    short = {**item, key: [_cut_post(post, cut) for post in item[key]]}
     if "body" in item:
         short["body"] = _truncate(item["body"], cut)
     return short
@@ -823,8 +817,8 @@ def build_review_context(
     The result is size-capped so it can be passed between jobs. The description comes first,
     then uncleared P0/P1 findings, answered or not, since a reviewer can't re-check one it isn't
     shown, then decisions (accepted risk, won't fix, follow-up...), then other answered findings,
-    then everything else, newest first. All but the last group are shortened (see CONTEXT_CUTS)
-    before any of them is left out.
+    then everything else, newest first. When all but the last group don't fit, they are shortened
+    (see CONTEXT_CUTS) before any of them is left out, and nothing from the last group is shown.
     """
     app_slug = _bare_login(app_login)
     # Everything there is to show, as (tier, date, position, kind, item). Lower tiers matter more.
@@ -957,13 +951,13 @@ def build_review_context(
     empty = {"v": CONTEXT_VERSION, "description": description, "findings": [], "discussions": [], "comments": [], "omitted": 0}
     budget = max_chars - 16 - size(empty)  # Small margin for the final `omitted` digits.
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]), reverse=True)
+    shown = [item for *_, item in candidates]
     important = [item for tier, *_, item in candidates if tier <= 3]
-    shown = important
-    for cut in CONTEXT_CUTS:
-        if sum(size(item) + 1 for item in shown) <= budget:
-            break
-        shown = [_shorten_context_item(item, cut) for item in important]
-    shown += [item for tier, *_, item in candidates if tier > 3]
+    if sum(size(item) + 1 for item in important) > budget:
+        for cut in CONTEXT_CUTS:
+            shown = [_shorten_context_item(item, cut) for item in important]
+            if sum(size(item) + 1 for item in shown) <= budget:
+                break
 
     kept: dict[str, list[tuple[int, dict[str, Any]]]] = {"finding": [], "discussion": [], "comment": []}
     for (tier, _, position, kind, _), item in zip(candidates, shown):
@@ -971,8 +965,8 @@ def build_review_context(
         if cost <= budget:
             kept[kind].append((position, item))
             budget -= cost
-        elif tier == 1:
-            break  # Only the oldest are left out, and nothing that matters less takes their place.
+        elif tier <= 3:
+            break  # Nothing older or less important takes its place.
 
     def ordered(kind: str) -> list[dict[str, Any]]:
         return [item for _, item in sorted(kept[kind], key=lambda pair: pair[0])]

@@ -1371,8 +1371,8 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         f"The repository is checked out at the pull request head ({head_sha}). The pull request's changes are "
         f"`git diff {merge_base}...HEAD`. The code the finding points at may have moved or changed since.",
         "",
-        "First set `response`. If any reply accepts the finding and its author hasn't since taken that back, it is an "
-        "acceptance. Otherwise classify the newest reply from a person:",
+        "First set `response`. If a reply by an owner, member or collaborator accepts the finding and its author "
+        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply from a person:",
         "- acceptance: they are leaving the finding as it is, whether or not they agree with it, for example "
         "\"accepting this risk\", \"ignore this\", \"won't fix\" or \"leaving as is\". Deferring it to a follow-up, or calling "
         "it out of scope or a deliberate trade-off, is an acceptance too.",
@@ -1380,8 +1380,7 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         "- dispute: they argue that the finding is wrong or can't happen.",
         "- unclear: anything else, such as a question or a plan to fix it, or if you aren't sure they accepted it.",
         "For an acceptance, copy the words that accept it into `acceptance_quote`, exactly as written in that reply "
-        "and not from text it quotes, and put its author's login in `accepted_by`. If several people accepted it, use an "
-        "owner, member or collaborator's reply. Otherwise leave both empty.",
+        "and not from text it quotes, and put its author's login in `accepted_by`. Otherwise leave both empty.",
         "",
         "Then choose one verdict:",
         "- withdraw: the finding no longer stands. It has been fixed; or an explanation in the thread holds up when "
@@ -1391,8 +1390,9 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
            else "P0/P1 block merging; P2/P3 do not."),
         "",
         "Rules:",
-        "- Only an owner, member or collaborator (including a PR author who is one) can accept a finding. A reply "
-        "from an outside contributor is an explanation to check: if it gives a reason, classify it as a dispute.",
+        "- Only an owner, member or collaborator (including a PR author who is one) can accept a finding. If the "
+        "newest reply is an outside contributor's, a reason they give is a dispute to check. If they only accept the "
+        "finding, still set `response` to acceptance and name them, and keep the finding: their acceptance is refused.",
         "- An acceptance is final at every severity. Withdraw the finding even if you disagree.",
         "- A thread resolved by an owner, member or collaborator (marked `(collaborator)`) dismisses the finding "
         "(they disagree or accept it). A thread resolved by someone else without an explanation is not a dismissal on its own.",
@@ -1493,19 +1493,29 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     if response != "acceptance":
         return parse_thread_verdict(data, item["severity"])
     login = str(data.get("accepted_by") or "").strip().lstrip("@").lower()
+    words = _plain_words(str(data.get("acceptance_quote") or ""))
     posts = item.get("posts") or []
-    deciding = [post for post in posts if _can_decide(str(post.get("role") or ""))]
-    theirs = [post for post in deciding if str(post.get("author") or "").lower() == login]
-    if not deciding or (not theirs and any(str(post.get("author") or "").lower() == login for post in posts)):
+
+    def by_them(post: dict[str, Any]) -> bool:
+        return str(post.get("author") or "").lower() == login
+
+    def has_words(post: dict[str, Any]) -> bool:
+        own_text = re.sub(r"^\s*>.*$", "", str(post.get("body") or ""), flags=re.MULTILINE)
+        return bool(words) and f" {words} " in f" {_plain_words(own_text)} "
+
+    deciding = [i for i, post in enumerate(posts) if _can_decide(str(post.get("role") or ""))]
+    accepting = [i for i, post in enumerate(posts) if by_them(post) and has_words(post)]
+    if any(i in deciding for i in accepting):
+        reply = f"{posts[accepting[-1]]['author']} accepted this finding as it is, which settles it."
+        return {"verdict": "withdraw", "severity": item["severity"], "reply": reply, "accepted": True}
+    if not deciding or (accepting and accepting[-1] > deciding[-1]):
         return leave_standing(
             item, "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
         )
-    words = _plain_words(str(data.get("acceptance_quote") or ""))
-    own_text = [re.sub(r"^\s*>.*$", "", str(post.get("body") or ""), flags=re.MULTILINE) for post in theirs]
-    if not words or not any(f" {words} " in f" {_plain_words(text)} " for text in own_text):
-        raise UnconfirmedAcceptance(f"Thread re-check reported an acceptance that isn't in a reply by {login!r}.")
-    reply = f"{theirs[-1]['author']} accepted this finding as it is, which settles it."
-    return {"verdict": "withdraw", "severity": item["severity"], "reply": reply, "accepted": True}
+    if any(by_them(post) for i, post in enumerate(posts) if i not in deciding):
+        # Someone who can decide has replied since, and answering only this would leave their reply unread.
+        raise ReviewParseError(f"Thread re-check took {login!r}, who can't decide, as accepting over a newer reply.")
+    raise UnconfirmedAcceptance(f"Thread re-check reported an acceptance that isn't in a reply by {login!r}.")
 
 
 def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[str, Any]) -> str:

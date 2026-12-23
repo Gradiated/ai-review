@@ -2238,6 +2238,23 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         # In a private repository everyone who can comment can accept.
         self.assertEqual(self._recheck("P1", [outsider], model, **fork, private=True)[1], "success")
 
+    def test_members_reply_after_an_outsiders_acceptance_is_judged_on_its_own(self):
+        fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}
+        replies = [("someone", "User", "CONTRIBUTOR", "Won't fix."), ("alice", "User", "MEMBER", "load() exits first, so cfg is never None.")]
+        outsiders = self._model(quote="Won't fix", by="someone")
+        with mock.patch.object(ai_review.time, "sleep"):
+            # Retried, and the answer is then about what the member said...
+            answer, state = self._recheck("P1", replies, [outsiders, self._model("dispute", verdict="withdraw")], **fork)
+            self.assertIn(f"Withdrawn. It no longer blocks merging.\n\n{self.ARGUMENT}", answer)
+            self.assertEqual(state, "success")
+            # ...or, failing that, the member's reply stays unanswered for the next run.
+            for later in ([], [("someone", "User", "CONTRIBUTOR", "Thanks!")]):
+                fixture = self._fixture("P1", [*replies, *later], **fork)
+                data = self._check(fixture, [outsiders, outsiders], returncode=1)
+                self.assertEqual((list(data["checks"][0]), self._post(fixture, data)), (["finding_id", "error"], []))
+        prompt = ai_review.render_thread_check_prompt({"severity": "P1", "posts": []}, "claude", head_sha=HEAD, merge_base=OLD)
+        self.assertIn("If a reply by an owner, member or collaborator accepts the finding", prompt)
+
     def test_unconfirmed_acceptance_is_retried_then_answered_with_how_to_accept(self):
         replies = [("joshsny", "User", "MEMBER", "Accepting this risk.")]
         wrong, right = self._model(quote="accepting this risk"), self._model(quote="accepting this risk", by="joshsny")
@@ -2265,6 +2282,13 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         kept, state = self._recheck("P1", [dispute], self._model("dispute"))
         self.assertEqual(state, "failure")
         replies = [dispute, (APP, "Bot", "NONE", kept), ("joshsny", "User", "MEMBER", "OK, accepting this risk.")]
+        # The model sees the bot's earlier answer without its line on how to accept, which nobody wrote.
+        [thread] = self._fixture("P1", replies)["threads"]
+        pending = ai_review.pending_thread_checks(threads=[thread], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        prompt = ai_review.render_thread_check_prompt(pending["claude"][0], "claude", head_sha=HEAD, merge_base=OLD)
+        self.assertIn(ai_review.HOW_TO_ACCEPT, kept)
+        self.assertIn(self.ARGUMENT, prompt)
+        self.assertNotIn(ai_review.HOW_TO_ACCEPT, prompt)
         accepted, state = self._recheck("P1", replies, self._model(quote="accepting this risk", by="joshsny"))
         self.assertEqual((ai_review.parse_thread_marker(accepted)["accepted"], state), (True, "success"))
 

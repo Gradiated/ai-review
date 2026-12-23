@@ -115,11 +115,11 @@ CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
 CONTEXT_CUT_MARK = "\n…\n"  # Joins the kept parts of a shortened post.
 CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
-# Where a sentence in a shortened post clearly ends and the next one starts. Not at a line break, "e.g." or "...", and not
-# at a list item that may belong to a sentence before it ("I won't do either of these:").
-_FULL_STOP = r"(?<![.…])(?<!e\.g)(?<!i\.e)[.!?][\"'’”)\]*_`]*"
-SENTENCE_END_RE = re.compile(rf"{_FULL_STOP}(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n|\Z)|(?<!:)\n\s*\n")
-SENTENCE_START_RE = re.compile(rf"{_FULL_STOP}\s+(?=[\"'‘“(\[*_`]*[A-Z])|(?<!:)\n\s*\n(?!\s*(?:[-*+]|\d+[.)])\s)")
+# Where a sentence in a shortened post clearly ends: at a full stop, but not at "...", "17.", "1." or "e.g.", and not at a
+# line break, a blank line or a list item, which can all belong to the sentence before them ("I won't do either of these:").
+FULL_STOP = r"(?<![.…\d])(?<!\b\w)[.!?][\"'’”)\]*_`]*"
+SENTENCE_END_RE = re.compile(rf"{FULL_STOP}(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n)")
+SENTENCE_START_RE = re.compile(rf"{FULL_STOP}\s+(?=[\"'‘“(\[*_`]*[A-Z])")
 QUOTED_LINE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)  # Text a post quotes, which isn't its author's.
 # Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
 DECISION_RE = re.compile(
@@ -832,8 +832,14 @@ def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
             spans[-1] = (spans[-1][0], max(spans[-1][1], end))
         else:
             spans.append((start, end))
-    after_quotes = {end for _, end in quotes}  # A part that starts there starts with their own sentence: mark it with a blank line.
-    body = CONTEXT_CUT_MARK.join(("\n" if start in after_quotes else "") + text[start:end].strip() for start, end in spans)
+
+    def starts_sentence(start: int) -> bool:
+        """Whether a part starts right after a quote, with nothing of its author's left unfinished before the quote."""
+        before = QUOTED_LINE_RE.sub("", text[:start]).rstrip()
+        return any(start == end for _, end in quotes) and (not before or bool(re.search(rf"{FULL_STOP}\Z", before)))
+
+    # A blank line marks a part whose first sentence is whole.
+    body = CONTEXT_CUT_MARK.join(("\n" if starts_sentence(start) else "") + text[start:end].strip() for start, end in spans)
     return {**post, "body": body if spans[-1][1] >= len(text) else f"{body}…"}
 
 
@@ -1607,7 +1613,7 @@ def _whole_sentences(text: str) -> list[str]:
         if i + 1 < len(parts) or cut_at_end:
             ends = [match.end() for match in SENTENCE_END_RE.finditer(part)]
             part = part[: ends[-1]] if ends else ""
-        if i and not part.startswith("\n"):  # A blank line there marks a part whose first sentence is whole.
+        if i and not part.startswith("\n"):  # See _cut_post.
             start = SENTENCE_START_RE.search(part)
             part = part[start.end() :] if start else ""
         whole.append(part)

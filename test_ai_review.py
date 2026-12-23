@@ -3465,19 +3465,24 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             "a sentence": f"{notes}OK. {yes}.{notes}",
             "after a bold one": f"{notes}\n- **{'Crash on start, ' * 5}again (P1).** {yes}.\n- **{'Slow start, ' * 9}**",
             "right after a quote": f"> {notes}\n\n{yes}.",
-            "the last words shown": f"{notes}{yes}{' really' * 8} ok. {notes}",
+            "after a finished sentence and a quote": f"{notes}Fixed.\n\n> {notes}\n\n{yes}.",
             "a paragraph without a full stop": f"{notes[:119]}\n\n{yes}\n\n{notes}",
         }
         cut = {
             **{f"no start, after {end!r}": (f"{notes}{no.format(end)}{notes}", late) for end in ("\n", " e.g. Bob, ", " i.e. Bob, ", " well... Bob ")},
             "no end, later on": (f"{notes}{bad_idea} {notes}", "Accepting this risk while customers can still get two"),
             "no end, at the first cut": (f"{notes[:140]}{bad_idea} {notes}", "Accepting this risk while customers can still get two"),
-            "no introduction to a list": (f"{notes}{either}:\n1. accept this risk and hope\n2. ship it without a fix\n{notes}", "accept this risk and hope"),
+            **{f"no introduction to list item {n}": (f"{notes}{either}:\n{n} Accept this risk and hope.\n{n} Ship it without a fix\n{notes}", "accept this risk and hope")
+               for n in ("-", "1.", "12.")},
             "no introduction to a paragraph": (f"{notes}{either}:\n\nAccept this risk and hope.\n\n{notes}", "Accept this risk and hope"),
-            "a list still to come": (f"{notes[:119]}Accepting this risk is fine only after:\n\n- {'a very long condition ' * 9}. {notes}", "Accepting this risk is fine"),
+            **{f"a list still to come, after {end!r}": (f"{notes[:119]}Accepting this risk is fine only{end}- {'a very long condition ' * 9}. {notes}", "Accepting this risk is fine")
+               for end in (" after:\n\n", " after:\r\n\r\n", " after: \n\n\n", " if\n\n")},
+            "a number's dot at the cut": (f"{notes}Accepting this risk is only OK when every worker has moved over to Postgres 17.2, and none has. {notes}", "Accepting this risk is only OK"),
+            "nothing shown after a full stop": (f"{notes}{yes}{' really' * 8} ok. {notes}", yes),
+            "unfinished before a quote": (f"{notes}I would never say, after all of this,\n> Won't fix\nthat {yes}.", yes),
             "quoted, after a cut": (f"{notes}{'and so on ' * 8}the risk here is real\n> They said no. We accept this risk. They meant it.\nI disagree. {notes}", "We accept this risk"),
             "around a quote, after a cut": (f"{notes}{either} is, given the risk,\n> as they say\nto accept this risk. {notes}", "to accept this risk"),
-            "on both sides of a cut": (f"{notes[:182]}That's who we are.\n\n> {notes}\n\nAccepting this risk is wrong.", yes),
+            "on both sides of a cut": (f"{notes[:175]}That's who we are. Sorry.\n\n> {notes}\n\nAccepting this risk is wrong.", yes),
         }
         for name, (text, quote) in {**{name: (text, yes) for name, text in whole.items()}, **cut}.items():
             with self.subTest(name):

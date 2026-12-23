@@ -150,6 +150,8 @@ THREAD_VERDICT_SCHEMA = {
         "reply": {"type": "string"},
     },
 }
+# What is read of each comment, on a thread's first page and on later ones.
+THREAD_COMMENT_FIELDS = "author { __typename login } databaseId authorAssociation body createdAt"
 REVIEW_THREADS_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -167,20 +169,27 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           resolvedBy { login }
           comments(first: 50) {
             totalCount
-            nodes {
-              author { __typename login }
-              databaseId
-              authorAssociation
-              body
-              createdAt
-            }
+            pageInfo { hasNextPage endCursor }
+            nodes { %s }
           }
         }
       }
     }
   }
 }
-"""
+""" % THREAD_COMMENT_FIELDS
+THREAD_COMMENTS_QUERY = """
+query($threadId: ID!, $cursor: String!) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { %s }
+      }
+    }
+  }
+}
+""" % THREAD_COMMENT_FIELDS
 
 
 RESOLVE_THREAD_MUTATION = """
@@ -1716,23 +1725,53 @@ def gh_api(
     return parsed
 
 
-def fetch_review_threads(repo: str, pr: str, token: str, max_pages: int = 10) -> list[dict[str, Any]]:
+def _next_cursor(connection: dict[str, Any], seen: set[str]) -> str:
+    """Where a GraphQL connection's next page starts, or "" after its last one.
+
+    Raises if GitHub doesn't say, or repeats a cursor in `seen`, so a read neither stops short nor loops.
+    """
+    page = connection.get("pageInfo") or {}
+    if page.get("hasNextPage") is False:
+        return ""
+    cursor = page.get("endCursor") or ""
+    if not cursor or cursor in seen:
+        raise RuntimeError("GitHub didn't say where the next page of review threads or their comments starts.")
+    seen.add(cursor)
+    return cursor
+
+
+def fetch_review_threads(repo: str, pr: str, token: str) -> list[dict[str, Any]]:
+    """Every review thread on the PR, oldest first, each with all its comments. Raises if any can't be read."""
     owner, name = repo.split("/", 1)
     threads: list[dict[str, Any]] = []
+    seen: set[str] = set()
     cursor = ""
-    for _ in range(max_pages):
+    while True:
         variables: dict[str, Any] = {"owner": owner, "name": name, "number": int(pr)}
         if cursor:
             variables["cursor"] = cursor
         data = gh_api("graphql", token=token, fields={"query": REVIEW_THREADS_QUERY}, graphql_vars=variables)
         pull = (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequest") or {}
         connection = pull.get("reviewThreads") or {}
-        threads.extend(connection.get("nodes") or [])
-        page = connection.get("pageInfo") or {}
-        cursor = page.get("endCursor") or ""
-        if not page.get("hasNextPage") or not cursor:
-            break
-    return threads
+        for thread in connection.get("nodes") or []:
+            _fetch_other_comments(thread, token)
+            threads.append(thread)
+        cursor = _next_cursor(connection, seen)
+        if not cursor:
+            return threads
+
+
+def _fetch_other_comments(thread: dict[str, Any], token: str) -> None:
+    """Add the comments after a thread's first page to it."""
+    comments = thread.get("comments") or {}
+    seen: set[str] = set()
+    cursor = _next_cursor(comments, seen)
+    while cursor:
+        variables = {"threadId": thread["id"], "cursor": cursor}
+        data = gh_api("graphql", token=token, fields={"query": THREAD_COMMENTS_QUERY}, graphql_vars=variables)
+        page = (((data or {}).get("data") or {}).get("node") or {}).get("comments") or {}
+        comments["nodes"].extend(page.get("nodes") or [])
+        cursor = _next_cursor(page, seen)
 
 
 def fetch_discussion(repo: str, pr: str, token: str) -> dict[str, list[dict[str, Any]]] | None:
@@ -2705,8 +2744,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
     # A withdrawn finding's thread stays open for a person to resolve: the gate job tries to, but the app isn't allowed.
     # A follow-up run for threads this run left over is queued only after it answered something
-    # (with a reply or a marker), so it can't loop, even on a thread too long for prepare to see
-    # the other run's answer.
+    # (with a reply or a marker), so it can't loop.
     write_github_outputs({"replied": "true" if posted else "false"})
     return 1 if failures else 0
 

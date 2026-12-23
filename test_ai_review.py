@@ -172,18 +172,25 @@ elif endpoint == "graphql":
                 "originalCommit": {"oid": fixture["head"]},
             }]},
         }
-    print(json.dumps({
-        "data": {
-            "repository": {
-                "pullRequest": {
-                    "reviewThreads": {
-                        "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [strip_commits(thread_node(t)) for t in fixture["threads"]],
-                    }
-                }
-            }
-        }
-    }))
+    def page(nodes, connection, after):
+        # As many nodes as the query asks for, and where the next page starts.
+        start = int(after or 0)
+        end = start + int(re.search(connection + r"\(first: (\d+)", fields["query"]).group(1))
+        more = end < len(nodes)
+        return {"totalCount": len(nodes), "pageInfo": {"hasNextPage": more, "endCursor": str(end) if more else None}, "nodes": nodes[start:end]}
+
+    threads = [strip_commits(thread_node(t)) for t in fixture["threads"]]
+    if "threadId" in fields:
+        if fixture.get("fail_later_comments"):
+            sys.stderr.write("gh: Bad Gateway (HTTP 502)\n")
+            sys.exit(1)
+        [thread] = [t for t in threads if t.get("id") == fields["threadId"]]
+        print(json.dumps({"data": {"node": {"comments": page(thread["comments"]["nodes"], "comments", fields["cursor"])}}}))
+        sys.exit(0)
+    threads = page(threads, "reviewThreads", fields.get("cursor"))
+    for thread in threads["nodes"]:
+        thread["comments"] = page(thread["comments"]["nodes"], "comments", None)
+    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}))
 elif "/pulls/" in endpoint:
     print(json.dumps({
         "state": fixture["state"],
@@ -2728,6 +2735,105 @@ stdin = sys.stdin.read() if "-" in args else None
 pathlib.Path(args[args.index("-o") + 1]).write_text("Patch is correct. No issues found.")
 log.write_text(json.dumps({"args": args, "stdin": stdin}))
 '''
+
+
+class LongDiscussionTests(GhHarness, unittest.TestCase):
+    """Every thread and comment counts, however many pages GitHub needs to list them."""
+
+    P1 = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
+    NOISE = ("someone", "User", "NONE", "+1")
+    ACCEPTS = ("alice", "User", "MEMBER", "Accepting this risk.")
+
+    def _recheck(self, seen: int, **check) -> tuple:
+        check = {"original_severity": "P1", "severity": "P1", "reply": "ok", "seen": seen, **check}
+        return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="claude", model="m", commit=MID, check=check))
+
+    def _prepare(self, replies, **overrides) -> dict:
+        """A new commit on a PR whose only finding, comment 1000, has these replies."""
+        reviews = [make_marker_review(review_id=1, reviewer="claude", commit=MID, blocking_count=1, finding_count=1)]
+        overrides = {"role": "read", **overrides}  # So only members' posts count.
+        fixture = self._base_fixture(reviews=reviews, threads=[make_thread(self.P1, replies=replies)], **overrides)
+        return self._run_cmd(["prepare"], fixture, {"EVENT": "pull_request_target"})[0]
+
+    def test_acceptance_in_the_60th_comment_reaches_the_recheck_and_codex(self):
+        # Alone on its page, and with more pages after the next one.
+        for after in (0, 200):
+            with self.subTest(after=after):
+                out = self._prepare([self.NOISE] * 58 + [self.ACCEPTS] + [self.NOISE] * after)
+                [item] = json.loads(out["claude_threads"])
+                self.assertEqual(item["seen"], 1059)
+                prompt = ai_review.render_thread_check_prompt(item, "claude", head_sha=HEAD, merge_base=OLD)
+                self.assertIn("Accepting this risk.", prompt)
+                self.assertIn("Accepting this risk.", ai_review.render_context_instructions(json.loads(out["review_context"]), "codex"))
+
+    def test_blocker_is_held_when_the_bot_answered_the_member_after_comment_50(self):
+        member = ("alice", "User", "MEMBER", "Is this reachable?")
+        contributor = ("bob", "User", "CONTRIBUTOR", "load() exits first, so cfg is never None.")
+        out = self._prepare(
+            [member] + [self.NOISE] * 53 + [self._recheck(1001, verdict="keep"), contributor],
+            author="bob", author_association="CONTRIBUTOR",
+        )
+        [item] = json.loads(out["claude_threads"])
+        self.assertEqual((item["seen"], item["decider_waiting"]), (1056, False))
+        model = {"response": "dispute", "acceptance_quote": "", "accepted_by": "", "verdict": "withdraw", "severity": "P1", "reply": "Right."}
+        check = ai_review.settle_thread_check(model, item)
+        self.assertEqual((check["verdict"], check["severity"], bool(check["held"])), ("keep", "P1", True))
+
+    def test_finding_whose_acceptance_was_recorded_after_comment_50_is_not_rechecked(self):
+        accepted = self._recheck(1001, verdict="withdraw", accepted=True)
+        out = self._prepare([self.ACCEPTS] + [self.NOISE] * 53 + [accepted, ("alice", "User", "MEMBER", "Thanks.")])
+        self.assertEqual(out["claude_threads"], "")
+        self.assertTrue(out["review_context"])  # The discussion was read.
+
+    def _gate(self, last_thread, **overrides) -> str:
+        """The gate's status on a PR with 1,001 threads, whose last one has the P1."""
+        comments = [{"id": 9000, "pull_request_review_id": 1, "user": {"login": APP_BOT}, "in_reply_to_id": None, "original_commit_id": HEAD, "body": self.P1}]
+        reviews = [
+            make_marker_review(review_id=1, reviewer="claude", commit=HEAD, blocking_count=1, finding_count=1),
+            make_marker_review(review_id=2, reviewer="codex", commit=HEAD),
+        ]
+        others = [make_thread("Nit.", first_author="alice", first_type="User", first_id=i) for i in range(1000)]
+        fixture = self._base_fixture(reviews=reviews, comments=comments, threads=[*others, last_thread], **overrides)
+        return self._run_cmd(["evaluate-gate"], fixture)[1][0]["state"]
+
+    def test_resolving_the_last_of_1001_threads_clears_its_blocker(self):
+        self.assertEqual(self._gate(make_thread(self.P1, first_id=9000)), "failure")
+        self.assertEqual(self._gate(make_thread(self.P1, first_id=9000, resolved=True, resolved_by="alice")), "success")
+
+    def test_a_failed_read_of_later_comments_fails_the_whole_read(self):
+        replies = [self.NOISE] * 58 + [self.ACCEPTS]
+        out = self._prepare(replies, fail_later_comments=True)
+        self.assertEqual((out["run_claude"], out["claude_threads"], out["review_context"]), ("true", "", ""))
+        # The gate clears nothing on a discussion it couldn't read.
+        resolved = make_thread(self.P1, first_id=9000, resolved=True, resolved_by="alice", replies=replies)
+        self.assertEqual(self._gate(resolved, fail_later_comments=True), "failure")
+
+    def test_reading_stops_with_an_error_when_the_next_page_is_missing_or_repeats(self):
+        def connection(cursor, more=True, nodes=()) -> dict:
+            return {"pageInfo": {"hasNextPage": more, "endCursor": cursor}, "nodes": list(nodes)}
+
+        def threads(page) -> dict:
+            return {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
+
+        def comments(page) -> dict:
+            return {"data": {"node": page and {"comments": page}}}
+
+        def one_thread() -> dict:
+            return threads(connection(None, False, [{"id": "T", "comments": connection("a")}]))
+
+        cases = {
+            "threads repeat a cursor": [threads(connection(c)) for c in "aba"],
+            "threads have no cursor": [threads(connection(None))],
+            "no threads in the answer": [threads(connection("a")), threads(None)],
+            "comments repeat a cursor": [one_thread(), comments(connection("b")), comments(connection("a"))],
+            "comments have no cursor": [one_thread(), comments(connection(None))],
+            "the thread is gone": [one_thread(), comments(None)],
+        }
+        for name, answers in cases.items():
+            with self.subTest(name), mock.patch.object(ai_review, "gh_api", side_effect=answers) as gh:
+                with self.assertRaisesRegex(RuntimeError, "next page"):
+                    ai_review.fetch_review_threads("o/r", "1", "t")
+                self.assertEqual(gh.call_count, len(answers))
 
 
 class IncrementalBaseTests(unittest.TestCase):

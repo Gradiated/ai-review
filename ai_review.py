@@ -111,7 +111,7 @@ CONTEXT_HUMAN_MAX_CHARS = 2000  # Each human comment or reply.
 CONTEXT_DESCRIPTION_MAX_CHARS = 4000
 CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
-# Posts that read like a decision about an issue are kept first when the context is trimmed.
+# Posts that read like a decision about an issue are kept ahead of other posts when the context is trimmed.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing)?|risks?|won'?t fix|wontfix|not (?:going to|gonna) fix|intentional(?:ly)?|"
     r"by design|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|trade-?offs?|defer(?:red)?|"
@@ -788,9 +788,9 @@ def build_review_context(
     review threads people started themselves; and PR-level comments and review bodies.
     Human posts are kept only from the PR author and repository owners/members/collaborators.
     The result is size-capped so it can be passed between jobs. Under pressure the
-    description comes first, then answered findings and posts that read like decisions
-    (accepted risk, won't fix, follow-up...), then open blockers, then everything else,
-    newest first.
+    description comes first, then unanswered blocking (P0/P1) findings, since a reviewer can't
+    re-check one it isn't shown, then answered findings and posts that read like decisions
+    (accepted risk, won't fix, follow-up...), then everything else, newest first.
     """
     app_slug = _bare_login(app_login)
     findings: list[dict[str, Any]] = []
@@ -913,9 +913,9 @@ def build_review_context(
             decision = bool(DECISION_RE.search(text_of(kind, item)))
             if kind == "finding":
                 responded = bool(item["replies"]) or item["thread"] == "resolved"
-                tier = 1 if responded else (2 if item["severity"] in BLOCKING_SEVERITIES else 4)
+                tier = 2 if responded else (1 if item["severity"] in BLOCKING_SEVERITIES else 4)
             else:
-                tier = 1 if decision else 3
+                tier = 2 if decision else 3
             candidates.append(((tier, -seq), kind, seq, item))
     candidates.sort(key=lambda c: c[0])
 

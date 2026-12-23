@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import http.server
 import itertools
 import json
@@ -1454,6 +1455,50 @@ class ReviewContextTests(unittest.TestCase):
             [["We", "accept"], ["chatter", "4"], ["chatter", "5"]],
         )
         self.assertEqual(context["omitted"], 13)
+
+    def _kept_over_the_limit(self, max_chars: int) -> collections.Counter:
+        """What is kept, by kind, of a PR whose oldest findings are its 12 unanswered blockers.
+
+        Items are about the same size, so none slips into room a more important one left.
+        """
+
+        def finding(kind: str, reviewer: str, severity: str, length: int, replies=()) -> dict:
+            text = ai_review.format_finding_markdown(reviewer, make_finding(severity, kind, body="x" * length))
+            return make_thread(text, replies=replies)
+
+        def comment(day: int, body: str) -> dict:
+            return {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": body.ljust(1250, "."), "created_at": f"2026-12-{day:02}T00:00:00Z"}
+
+        reply = ("joshsny", "User", "OWNER", "Not reachable: validated in parse(). " + "x" * 500)
+        threads = [finding("Unanswered", r, s, 1100) for r in ("codex", "claude") for s in ("P0", "P1") for _ in range(3)]
+        threads += [finding("Answered", "codex", "P1", 500, [reply]) for _ in range(30)]
+        threads += [finding("Advisory", "codex", "P2", 1100) for _ in range(20)]
+        comments = [comment(1, "Accepting the risk of stale reads.")]
+        comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
+        context = ai_review.build_review_context(
+            app_login=APP_BOT,
+            pr_author="joshsny",
+            pr_description="Adds retries.",
+            threads=threads,
+            reviews_raw=[],
+            issue_comments_raw=comments,
+            max_chars=max_chars,
+        )
+        self.assertLessEqual(len(json.dumps(context, separators=(",", ":"))), max_chars)
+        self.assertEqual(context["description"]["body"], "Adds retries.")
+        kept = [f["title"] for f in context["findings"]] + [c["body"].split()[0] for c in context["comments"]]
+        self.assertEqual(context["omitted"], len(threads) + len(comments) - len(kept))
+        return collections.Counter(kept)
+
+    def test_context_over_the_limit_keeps_every_unanswered_blocker(self):
+        self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS)["Unanswered"], 12)
+
+    def test_context_over_the_limit_keeps_answers_and_decisions_before_the_rest(self):
+        # Room for the blockers and only some of the answered findings: nothing else gets in.
+        kept = self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS)
+        self.assertEqual((kept["Unanswered"], set(kept)), (12, {"Unanswered", "Answered"}))
+        # Room for all of those and the decision, although it's the oldest comment.
+        self.assertEqual(self._kept_over_the_limit(56500), {"Unanswered": 12, "Answered": 30, "Accepting": 1})
 
     def _sample_context(self, **overrides) -> dict:
         context = {

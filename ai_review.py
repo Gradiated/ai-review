@@ -1254,8 +1254,12 @@ def pending_thread_checks(
         if not parsed or not isinstance(finding_id, int):
             continue
         posts, latest, latest_human = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
-        if latest_human <= (_settled_through(latest) if latest else 0):
+        settled = _settled_through(latest) if latest else 0
+        if latest_human <= settled:
             continue
+        waiting = [
+            _graphql_post(node, pr_author, repo_private) for node in nodes[1:] if int(node.get("databaseId") or 0) > settled
+        ]
         # resolvedBy is a User, so it's null when the gate (an app) resolved the thread.
         person_resolved[finding_id] = bool(thread.get("isResolved")) and bool((thread.get("resolvedBy") or {}).get("login"))
         pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
@@ -1271,6 +1275,7 @@ def pending_thread_checks(
                 "posts": posts[-CONTEXT_MAX_THREAD_POSTS:],
                 "seen": latest_human,
                 "standing": {k: latest[k] for k in ("verdict", "severity")} if latest else None,
+                "decider_waiting": any(post and _can_decide(post["role"]) for post in waiting),
             }
         )
 
@@ -1372,7 +1377,9 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         f"`git diff {merge_base}...HEAD`. The code the finding points at may have moved or changed since.",
         "",
         "First set `response`. If a reply by an owner, member or collaborator accepts the finding and its author "
-        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply from a person:",
+        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply of theirs that no AI "
+        "reviewer has answered yet, even if an outside contributor replied after it. If there is none, classify the "
+        "newest reply from a person:",
         "- acceptance: they are leaving the finding as it is, whether or not they agree with it, for example "
         "\"accepting this risk\", \"ignore this\", \"won't fix\" or \"leaving as is\". Deferring it to a follow-up, or calling "
         "it out of scope or a deliberate trade-off, is an acceptance too.",
@@ -1391,7 +1398,7 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         "",
         "Rules:",
         "- Only an owner, member or collaborator (including a PR author who is one) can accept a finding. If the "
-        "newest reply is an outside contributor's, a reason they give is a dispute to check. If they only accept the "
+        "reply you classify is an outside contributor's, a reason they give is a dispute to check. If they only accept the "
         "finding, still set `response` to acceptance and name them, and keep the finding: their acceptance is refused.",
         "- An acceptance is final at every severity. Withdraw the finding even if you disagree.",
         "- A thread resolved by an owner, member or collaborator (marked `(collaborator)`) dismisses the finding "
@@ -1503,18 +1510,19 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
         own_text = re.sub(r"^\s*>.*$", "", str(post.get("body") or ""), flags=re.MULTILINE)
         return bool(words) and f" {words} " in f" {_plain_words(own_text)} "
 
-    deciding = [i for i, post in enumerate(posts) if _can_decide(str(post.get("role") or ""))]
-    accepting = [i for i, post in enumerate(posts) if by_them(post) and has_words(post)]
-    if any(i in deciding for i in accepting):
-        reply = f"{posts[accepting[-1]]['author']} accepted this finding as it is, which settles it."
+    roles = [str(post.get("role") or "") for post in posts]
+    accepted = [post for post, role in zip(posts, roles) if _can_decide(role) and by_them(post) and has_words(post)]
+    if accepted:
+        reply = f"{accepted[-1]['author']} accepted this finding as it is, which settles it."
         return {"verdict": "withdraw", "severity": item["severity"], "reply": reply, "accepted": True}
-    if not deciding or (accepting and accepting[-1] > deciding[-1]):
+    if not item.get("decider_waiting"):
+        # Only an outside contributor has written since the last re-check.
         return leave_standing(
             item, "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
         )
-    if any(by_them(post) for i, post in enumerate(posts) if i not in deciding):
-        # Someone who can decide has replied since, and answering only this would leave their reply unread.
-        raise ReviewParseError(f"Thread re-check took {login!r}, who can't decide, as accepting over a newer reply.")
+    if any(role != "AI reviewer" and not _can_decide(role) for role in roles):
+        # It may be the outside contributor's reply. Answering that would mark the other one as answered, unread.
+        raise ReviewParseError(f"Thread re-check named {login!r} as accepting, but someone who can decide awaits an answer.")
     raise UnconfirmedAcceptance(f"Thread re-check reported an acceptance that isn't in a reply by {login!r}.")
 
 
@@ -2445,8 +2453,8 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 unconfirmed = unconfirmed or isinstance(exc, UnconfirmedAcceptance)
-                quick = time.monotonic() - start < 45 and not isinstance(exc, subprocess.TimeoutExpired)
-                if attempt == 0 and (quick or unconfirmed):
+                # Only a quick failure is retried: the review is posted after this, within the job's time limit.
+                if attempt == 0 and time.monotonic() - start < 45 and not isinstance(exc, subprocess.TimeoutExpired):
                     time.sleep(5)
                     continue
                 break

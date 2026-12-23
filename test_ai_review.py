@@ -2204,17 +2204,21 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         member = ("alice", "User", "MEMBER", "> someone wrote: accepting this risk\n\nWhy would we? It is unacceptable.")
         fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}
         withdrawn = self._recheck_reply(verdict="withdraw", severity="P1", seen=1001)
-        cases = {  # replies, quote, accepted_by, where the finding then stands (None: can't be confirmed, so retried)
+        unseen = self._recheck_reply(verdict="keep", severity="P1", seen=1001)  # Posted after 1002, without seeing it.
+        unread, unconfirmed = ai_review.ReviewParseError, ai_review.UnconfirmedAcceptance
+        cases = {  # replies, quote, accepted_by, where the finding then stands or, if it's retried, why
             "outside contributor": ([outsider], "Accepting this risk", "someone", "keep"),
-            "words also in a member's refusal": ([refusal, outsider], "accepting this risk", "someone", "keep"),
+            "words also in a member's unanswered refusal": ([refusal, outsider], "accepting this risk", "someone", unread),
+            "a member's reply the last re-check missed": ([outsider, refusal, unseen, outsider], "accepting this risk", "someone", unread),
+            "nobody named, but a member's reply is unanswered": ([refusal, outsider], "accepting this risk", "", unread),
             "outside contributor, nobody named": ([outsider], "Accepting this risk", "", "keep"),
-            "nobody named": ([refusal], "accepting this risk", "", None),
-            "someone who isn't in the thread": ([refusal], "accepting this risk", "alice (member)", None),
+            "nobody named": ([refusal], "accepting this risk", "", unconfirmed),
+            "someone who isn't in the thread": ([refusal], "accepting this risk", "alice (member)", unconfirmed),
             "outside contributor, after a withdrawal": ([refusal, withdrawn, outsider], "Accepting this risk", "someone", "withdraw"),
-            "words nobody wrote": ([member], "won't fix", "alice", None),
-            "words the member only quoted": ([member], "accepting this risk", "alice", None),
-            "part of a word": ([member], "accept", "alice", None),
-            "no words": ([member], "...", "alice", None),
+            "words nobody wrote": ([member], "won't fix", "alice", unconfirmed),
+            "words the member only quoted": ([member], "accepting this risk", "alice", unconfirmed),
+            "part of a word": ([member], "accept", "alice", unconfirmed),
+            "no words": ([member], "...", "alice", unconfirmed),
         }
         for name, (replies, quote, by, stands) in cases.items():
             thread = self._fixture("P1", replies)["threads"][0]
@@ -2223,9 +2227,10 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
             for verdict, severity in (("withdraw", "P1"), ("keep", "P2")):
                 with self.subTest(name, verdict=verdict):
                     model = self._model(quote=quote, by=by, verdict=verdict, severity=severity)
-                    if stands is None:
-                        with self.assertRaises(ai_review.UnconfirmedAcceptance):
+                    if not isinstance(stands, str):
+                        with self.assertRaises(ai_review.ReviewParseError) as raised:
                             ai_review.settle_thread_check(model, pending["claude"][0])
+                        self.assertIs(type(raised.exception), stands)
                         continue
                     check = ai_review.settle_thread_check(model, pending["claude"][0])
                     self.assertEqual((check["verdict"], check["severity"], "accepted" in check), (stands, "P1", False))
@@ -2238,28 +2243,40 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         # In a private repository everyone who can comment can accept.
         self.assertEqual(self._recheck("P1", [outsider], model, **fork, private=True)[1], "success")
 
-    def test_members_reply_after_an_outsiders_acceptance_is_judged_on_its_own(self):
+    def test_members_unanswered_reply_is_judged_before_an_outsiders_acceptance_is_refused(self):
         fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}
-        replies = [("someone", "User", "CONTRIBUTOR", "Won't fix."), ("alice", "User", "MEMBER", "load() exits first, so cfg is never None.")]
-        outsiders = self._model(quote="Won't fix", by="someone")
-        with mock.patch.object(ai_review.time, "sleep"):
-            # Retried, and the answer is then about what the member said...
-            answer, state = self._recheck("P1", replies, [outsiders, self._model("dispute", verdict="withdraw")], **fork)
-            self.assertIn(f"Withdrawn. It no longer blocks merging.\n\n{self.ARGUMENT}", answer)
-            self.assertEqual(state, "success")
-            # ...or, failing that, the member's reply stays unanswered for the next run.
-            for later in ([], [("someone", "User", "CONTRIBUTOR", "Thanks!")]):
-                fixture = self._fixture("P1", [*replies, *later], **fork)
+        outsider = ("someone", "User", "CONTRIBUTOR", "OK, won't fix.")
+        explains = ("alice", "User", "MEMBER", "load() exits first, so cfg is never None.")
+        accepts = ("alice", "User", "MEMBER", "Won't fix.")
+        outsiders = self._model(quote="won't fix", by="someone")
+        judged = self._model("dispute", verdict="withdraw")
+        for name, replies, second, outcome in (
+            ("outsider first", [outsider, explains], judged, "Withdrawn."),
+            ("member first", [explains, outsider], judged, "Withdrawn."),
+            ("member accepts, outsider echoes it", [accepts, outsider], self._model(quote="won't fix", by="alice"), "Accepted."),
+        ):
+            with self.subTest(name), mock.patch.object(ai_review.time, "sleep"):
+                # A model that names the outsider is asked again, and the answer is then about what the member said...
+                answer, state = self._recheck("P1", replies, [outsiders, second], **fork)
+                self.assertIn(f":** {outcome} It no longer blocks merging.", answer)
+                self.assertEqual(state, "success")
+                # ...or, failing that, the member's reply stays unanswered for the next run.
+                fixture = self._fixture("P1", replies, **fork)
                 data = self._check(fixture, [outsiders, outsiders], returncode=1)
                 self.assertEqual((list(data["checks"][0]), self._post(fixture, data)), (["finding_id", "error"], []))
         prompt = ai_review.render_thread_check_prompt({"severity": "P1", "posts": []}, "claude", head_sha=HEAD, merge_base=OLD)
-        self.assertIn("If a reply by an owner, member or collaborator accepts the finding", prompt)
+        self.assertIn("even if an outside contributor replied after it", prompt)
 
     def test_unconfirmed_acceptance_is_retried_then_answered_with_how_to_accept(self):
         replies = [("joshsny", "User", "MEMBER", "Accepting this risk.")]
         wrong, right = self._model(quote="accepting this risk"), self._model(quote="accepting this risk", by="joshsny")
-        # Retried even when the first try was slow (each clock reading here is a minute later).
-        with mock.patch.object(ai_review.time, "sleep"), mock.patch.object(ai_review.time, "monotonic", side_effect=itertools.count(0, 60)):
+        # A slow first try isn't retried, so the job can't run out of time (each clock reading here is a minute later).
+        slow = mock.patch.object(ai_review.time, "monotonic", side_effect=itertools.count(0, 60))
+        with slow, mock.patch.object(ai_review.time, "sleep") as sleep:
+            answer, state = self._recheck("P1", replies, [wrong, right])
+            self.assertIn(ai_review.HOW_TO_ACCEPT, answer)
+            self.assertEqual((state, sleep.call_count), ("failure", 0))
+        with mock.patch.object(ai_review.time, "sleep"):
             answer, state = self._recheck("P1", replies, [wrong, right])
             self.assertTrue(ai_review.parse_thread_marker(answer)["accepted"])
             self.assertEqual(state, "success")

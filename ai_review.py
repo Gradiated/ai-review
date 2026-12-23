@@ -185,6 +185,10 @@ class ReviewParseError(ValueError):
     """Raised when reviewer output cannot be parsed reliably."""
 
 
+class UnconfirmedAcceptance(ReviewParseError):
+    """Raised when a re-check reports an acceptance that the thread doesn't bear out."""
+
+
 def normalize_path(path: str, repo_root: str = "") -> str:
     value = path.strip().strip("`").strip()
     if repo_root:
@@ -1470,12 +1474,18 @@ def parse_thread_verdict(data: Any, original_severity: str) -> dict[str, str]:
     return {"verdict": verdict, "severity": severity, "reply": reply}
 
 
+def leave_standing(item: dict[str, Any], reply: str) -> dict[str, Any]:
+    """An outcome that leaves the finding where its latest re-check, if any, put it."""
+    standing = item.get("standing") or {"verdict": "keep", "severity": item["severity"]}
+    return {**standing, "reply": reply}
+
+
 def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     """The outcome of re-checking `item`. The model's verdict decides it unless it read an acceptance.
 
     An acceptance is decided here: the words the model copied must be in a reply by the person it
     named, who must be able to decide. Text they quote (`>` lines) isn't theirs: it can hold an
-    outsider's words, or HOW_TO_ACCEPT.
+    outsider's words, or HOW_TO_ACCEPT. Raises UnconfirmedAcceptance when the name or words are wrong.
     """
     response = str((data.get("response") if isinstance(data, dict) else "") or "").strip().lower()
     if response not in THREAD_RESPONSES:
@@ -1483,19 +1493,17 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
     if response != "acceptance":
         return parse_thread_verdict(data, item["severity"])
     login = str(data.get("accepted_by") or "").strip().lstrip("@").lower()
-    theirs = [
-        post for post in item.get("posts") or []
-        if _can_decide(str(post.get("role") or "")) and str(post.get("author") or "").lower() == login
-    ]
-    if not theirs:
-        # Nobody who can decide accepted it, so the finding stands where it did.
-        reply = "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
-        standing = item.get("standing") or {"verdict": "keep", "severity": item["severity"]}
-        return {**standing, "reply": reply}
+    posts = item.get("posts") or []
+    deciding = [post for post in posts if _can_decide(str(post.get("role") or ""))]
+    theirs = [post for post in deciding if str(post.get("author") or "").lower() == login]
+    if not deciding or (not theirs and any(str(post.get("author") or "").lower() == login for post in posts)):
+        return leave_standing(
+            item, "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
+        )
     words = _plain_words(str(data.get("acceptance_quote") or ""))
     own_text = [re.sub(r"^\s*>.*$", "", str(post.get("body") or ""), flags=re.MULTILINE) for post in theirs]
     if not words or not any(f" {words} " in f" {_plain_words(text)} " for text in own_text):
-        raise ReviewParseError(f"Thread re-check quoted an acceptance that isn't in {login}'s replies.")
+        raise UnconfirmedAcceptance(f"Thread re-check reported an acceptance that isn't in a reply by {login!r}.")
     reply = f"{theirs[-1]['author']} accepted this finding as it is, which settles it."
     return {"verdict": "withdraw", "severity": item["severity"], "reply": reply, "accepted": True}
 
@@ -2429,6 +2437,15 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                     time.sleep(5)
                     continue
                 break
+        if isinstance(last_err, UnconfirmedAcceptance):
+            # Someone may well have accepted it, so say what would settle it rather than nothing.
+            reply = "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
+            return {
+                "finding_id": item["finding_id"],
+                "seen": item["seen"],
+                "original_severity": item["severity"],
+                **leave_standing(item, reply),
+            }
         return {"finding_id": item["finding_id"], "error": str(last_err)}
 
     with ThreadPoolExecutor(max_workers=min(3, len(items))) as pool:

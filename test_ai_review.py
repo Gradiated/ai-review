@@ -2123,7 +2123,7 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         return (APP, "Bot", "NONE", body)
 
     def _check(self, fixture, model, reviewer="claude") -> dict:
-        """The result of prepare, then the re-check with `model` as the model's answer."""
+        """The result of prepare, then the re-check with `model` as the model's answer (a list: one per try)."""
         out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch"})
         [item] = json.loads(out[f"{reviewer}_threads"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -2134,7 +2134,7 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env),
                 mock.patch.object(ai_review.subprocess, "run", return_value=no_git),
-                mock.patch.object(ai_review, f"_run_{reviewer}_thread_check", return_value=model),
+                mock.patch.object(ai_review, f"_run_{reviewer}_thread_check", side_effect=model if isinstance(model, list) else [model]),
                 mock.patch("builtins.print"),
             ):
                 self.assertEqual(ai_review.main(args), 0)
@@ -2203,10 +2203,12 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         member = ("alice", "User", "MEMBER", "> someone wrote: accepting this risk\n\nWhy would we? It is unacceptable.")
         fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}
         withdrawn = self._recheck_reply(verdict="withdraw", severity="P1", seen=1001)
-        cases = {  # replies, quote, accepted_by, where the finding then stands (None: retried, then left unanswered)
+        cases = {  # replies, quote, accepted_by, where the finding then stands (None: can't be confirmed, so retried)
             "outside contributor": ([outsider], "Accepting this risk", "someone", "keep"),
             "words also in a member's refusal": ([refusal, outsider], "accepting this risk", "someone", "keep"),
-            "nobody named": ([refusal], "accepting this risk", "", "keep"),
+            "outside contributor, nobody named": ([outsider], "Accepting this risk", "", "keep"),
+            "nobody named": ([refusal], "accepting this risk", "", None),
+            "someone who isn't in the thread": ([refusal], "accepting this risk", "alice (member)", None),
             "outside contributor, after a withdrawal": ([refusal, withdrawn, outsider], "Accepting this risk", "someone", "withdraw"),
             "words nobody wrote": ([member], "won't fix", "alice", None),
             "words the member only quoted": ([member], "accepting this risk", "alice", None),
@@ -2221,7 +2223,7 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
                 with self.subTest(name, verdict=verdict):
                     model = self._model(quote=quote, by=by, verdict=verdict, severity=severity)
                     if stands is None:
-                        with self.assertRaises(ai_review.ReviewParseError):
+                        with self.assertRaises(ai_review.UnconfirmedAcceptance):
                             ai_review.settle_thread_check(model, pending["claude"][0])
                         continue
                     check = ai_review.settle_thread_check(model, pending["claude"][0])
@@ -2234,6 +2236,21 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         self.assertEqual(state, "failure")
         # In a private repository everyone who can comment can accept.
         self.assertEqual(self._recheck("P1", [outsider], model, **fork, private=True)[1], "success")
+
+    def test_unconfirmed_acceptance_is_retried_then_answered_with_how_to_accept(self):
+        replies = [("joshsny", "User", "MEMBER", "Accepting this risk.")]
+        wrong, right = self._model(quote="accepting this risk"), self._model(quote="accepting this risk", by="joshsny")
+        with mock.patch.object(ai_review.time, "sleep"):
+            answer, state = self._recheck("P1", replies, [wrong, right])
+            self.assertTrue(ai_review.parse_thread_marker(answer)["accepted"])
+            self.assertEqual(state, "success")
+            answer, state = self._recheck("P1", replies, [wrong, wrong])
+            self.assertIn("Still stands (P1).", answer)
+            self.assertEqual(answer.split("\n\n")[1:-1], ["I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet.", ai_review.HOW_TO_ACCEPT])
+            self.assertEqual(state, "failure")
+            # One that was already withdrawn isn't raised again by it.
+            withdrawn = [("joshsny", "User", "MEMBER", "Not reachable."), self._recheck_reply(verdict="withdraw", severity="P1", seen=1001), *replies]
+            self.assertEqual(self._recheck("P1", withdrawn, [wrong, wrong])[1], "success")
 
     def test_acceptance_after_a_kept_finding_clears_it_for_good(self):
         dispute = ("joshsny", "User", "MEMBER", "cfg is never None here.")

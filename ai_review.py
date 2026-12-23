@@ -2171,7 +2171,7 @@ def _codex_common_args(*, model: str, effort: str, gateway_url: str) -> list[str
     ]
 
 
-# Share the impact threshold across full reviews, incremental reviews and reply checks.
+# Claude's impact threshold when it re-checks a finding people replied to. Its reviews don't get it (see _run_claude).
 CLAUDE_RUBRIC = """\
 # Severity calibration for Claude
 
@@ -2188,11 +2188,6 @@ For every P0 or P1, identify the changed code, the supported input or deployed c
 A required check that demonstrably fails on this revision and stops delivery can be P1. A test that would miss a hypothetical later change is P2 at most. For example, blocking the only production scraper and losing essential alerts can be P1. Missing a check for a second scraper that nobody has configured is P2 at most. Unverified external references, requests to confirm intent, speculative future inputs and pre-existing issues unchanged by this PR are never blockers.
 """
 
-CLAUDE_SEVERITY_GUIDANCE = CLAUDE_RUBRIC + """
-Use P0, P1, P2, P3 or P4 as the severity in each finding. Keep the /code-review JSON format.
-If restricted to legacy labels, reserve `important` for blockers, use `pre_existing` for existing issues and `nit` for other advisory feedback. Return an empty findings array if there is nothing useful to flag.
-"""
-
 
 def _run_claude(
     *,
@@ -2203,8 +2198,8 @@ def _run_claude(
     model: str,
     effort: str,
     timeout_s: int,
-    context_instructions: str = "",
 ) -> dict[str, Any]:
+    # `/code-review` runs in a separate agent. It gets the range, but not text appended to the system prompt.
     allowed_tools = ",".join([*CLAUDE_READ_ONLY_TOOLS, "Skill"])
     cmd = [
         "claude",
@@ -2227,16 +2222,7 @@ def _run_claude(
         "--max-turns",
         "30",
     ]
-    system_prompt = (
-        f"{CLAUDE_SEVERITY_GUIDANCE}\n\n{context_instructions}"
-        if context_instructions
-        else CLAUDE_SEVERITY_GUIDANCE
-    )
     with tempfile.TemporaryDirectory(prefix="claude-home-") as tmp_home:
-        # `/code-review` parses its own arguments, so severity calibration and earlier findings go in the system prompt.
-        context_file = Path(tmp_home) / "review-context.md"
-        context_file.write_text(system_prompt, encoding="utf-8")
-        cmd.extend(["--append-system-prompt-file", str(context_file)])
         env = _claude_env(tmp_home, gateway_url, api_key)
         proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True, timeout=timeout_s)
     if proc.returncode != 0:
@@ -2611,7 +2597,7 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         except RuntimeError as exc:
             failures += 1
             print(f"Could not reply on finding {finding_id}: {exc}", file=sys.stderr)
-    # The gate job resolves withdrawn findings' threads, from a fresh read on every pass, so it retries.
+    # A withdrawn finding's thread stays open for a person to resolve: the gate job tries to, but the app isn't allowed.
     # A follow-up run for threads this run left over is queued only after it answered something
     # (with a reply or a marker), so it can't loop, even on a thread too long for prepare to see
     # the other run's answer.
@@ -2735,7 +2721,8 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
         output_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
         return 0
 
-    context = load_review_context(os.environ.get("AI_REVIEW_CONTEXT", ""))
+    # Only Codex's review gets the discussion (see _run_claude).
+    context = load_review_context(os.environ.get("AI_REVIEW_CONTEXT", "")) if reviewer == "codex" else None
     context_instructions = render_context_instructions(context, reviewer) if context else ""
     if context:
         result_payload["context"] = review_context_stats(context)
@@ -2774,7 +2761,6 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
                         model=model,
                         effort=effort,
                         timeout_s=timeout_s,
-                        context_instructions=context_instructions,
                     )
                 else:
                     parsed = _run_codex(

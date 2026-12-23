@@ -973,8 +973,9 @@ def _neutralize(text: str) -> str:
 
 
 def _render_post(tag: str, post: dict[str, Any]) -> list[str]:
+    mark = ' unanswered="true"' if post.get("unanswered") else ""  # Only pending_thread_checks sets it.
     return [
-        f'<{tag} author="{_neutralize(post.get("author"))}" role="{_neutralize(post.get("role"))}">',
+        f'<{tag} author="{_neutralize(post.get("author"))}" role="{_neutralize(post.get("role"))}"{mark}>',
         _neutralize(post.get("body") or ""),
         f"</{tag}>",
     ]
@@ -1232,6 +1233,12 @@ def _thread_posts(
     return posts, latest, latest_human
 
 
+def _posts_to_show(posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The posts a re-check is shown, in thread order: unanswered ones first when there are too many, then the newest."""
+    ranked = sorted(range(len(posts)), key=lambda i: (not posts[i].get("unanswered"), -i))
+    return [posts[i] for i in sorted(ranked[:CONTEXT_MAX_THREAD_POSTS])]
+
+
 def pending_thread_checks(
     *,
     threads: list[dict[str, Any]],
@@ -1243,9 +1250,10 @@ def pending_thread_checks(
 
     A thread is pending when a trusted human post in it is newer (by comment id) than every
     post an earlier re-check had seen, unless one recorded an acceptance: that finding is never
-    re-checked again. Ordered for cap_thread_checks: blocking (P0/P1) findings
-    first, since those hold up the gate, then open threads (and ones the gate resolved, which a
-    reply may be disputing) before ones a person resolved, then newest reply first.
+    re-checked again. Posts that new by someone who can decide are marked `unanswered`, even when a
+    re-check that hadn't seen them was posted after them. Ordered for cap_thread_checks: blocking
+    (P0/P1) findings first, since those hold up the gate, then open threads (and ones the gate
+    resolved, which a reply may be disputing) before ones a person resolved, then newest reply first.
     """
     app_slug = _bare_login(app_login)
     pending: dict[str, list[dict[str, Any]]] = {r: [] for r in REVIEWERS}
@@ -1263,9 +1271,11 @@ def pending_thread_checks(
         settled = _settled_through(latest) if latest else 0
         if latest_human <= settled:
             continue
-        waiting = [
-            _graphql_post(node, pr_author, repo_private) for node in nodes[1:] if int(node.get("databaseId") or 0) > settled
-        ]
+        # The people's posts in `posts`, with their comment ids.
+        ids = [int(node.get("databaseId") or 0) for node in nodes[1:] if _graphql_post(node, pr_author, repo_private)]
+        for comment_id, post in zip(ids, (p for p in posts if p["role"] != "AI reviewer")):
+            if comment_id > settled and _can_decide(post["role"]):
+                post["unanswered"] = True
         # resolvedBy is a User, so it's null when the gate (an app) resolved the thread.
         person_resolved[finding_id] = bool(thread.get("isResolved")) and bool((thread.get("resolvedBy") or {}).get("login"))
         pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
@@ -1278,10 +1288,10 @@ def pending_thread_checks(
                 "outdated": bool(thread.get("isOutdated")),
                 "resolved": bool(thread.get("isResolved")),
                 "resolved_trusted": bool(thread.get("resolvedByTrusted")),
-                "posts": posts[-CONTEXT_MAX_THREAD_POSTS:],
+                "posts": _posts_to_show(posts),
                 "seen": latest_human,
                 "standing": {k: latest[k] for k in ("verdict", "severity")} if latest else None,
-                "decider_waiting": any(post and _can_decide(post["role"]) for post in waiting),
+                "decider_waiting": any(post.get("unanswered") for post in posts),
             }
         )
 
@@ -1383,9 +1393,9 @@ def render_thread_check_prompt(item: dict[str, Any], reviewer: str, *, head_sha:
         f"`git diff {merge_base}...HEAD`. The code the finding points at may have moved or changed since.",
         "",
         "First set `response`. If a reply by an owner, member or collaborator accepts the finding and its author "
-        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply of theirs that no AI "
-        "reviewer has answered yet, even if an outside contributor replied after it. If there is none, classify the "
-        "newest reply from a person:",
+        "hasn't since taken that back, it is an acceptance. Otherwise classify the newest reply tagged "
+        "`unanswered=\"true\"`: one of theirs that no AI reviewer has answered yet, even if a re-check or an outside "
+        "contributor's reply comes after it. If none is tagged, classify the newest reply from a person:",
         "- acceptance: they are leaving the finding as it is, whether or not they agree with it, for example "
         "\"accepting this risk\", \"ignore this\", \"won't fix\" or \"leaving as is\". Deferring it to a follow-up, or calling "
         "it out of scope or a deliberate trade-off, is an acceptance too.",

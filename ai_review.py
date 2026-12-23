@@ -113,7 +113,7 @@ CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
 CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
-# Posts that read like a decision about an issue are kept ahead of other posts when the context is trimmed.
+# Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing|able)?|risks?|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
     r"by design|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|trade-?offs?|defer(?:red)?|"

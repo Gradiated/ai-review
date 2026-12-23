@@ -2278,7 +2278,8 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         with slow, mock.patch.object(ai_review.time, "sleep") as sleep:
             answer, state = self._recheck("P1", replies, [wrong, right])
             self.assertIn(ai_review.HOW_TO_ACCEPT, answer)
-            self.assertEqual((state, sleep.call_count), ("failure", 0))
+            self.assertEqual(state, "failure")
+            self.assertNotIn(mock.call(5), sleep.mock_calls)  # subprocess sleeps too, briefly, while a command finishes.
         with mock.patch.object(ai_review.time, "sleep"):
             answer, state = self._recheck("P1", replies, [wrong, right])
             self.assertTrue(ai_review.parse_thread_marker(answer)["accepted"])

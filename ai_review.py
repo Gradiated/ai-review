@@ -1233,10 +1233,12 @@ def _thread_posts(
     return posts, latest, latest_human
 
 
-def _posts_to_show(posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The posts a re-check is shown, in thread order: unanswered ones first when there are too many, then the newest."""
-    ranked = sorted(range(len(posts)), key=lambda i: (not posts[i].get("unanswered"), -i))
-    return [posts[i] for i in sorted(ranked[:CONTEXT_MAX_THREAD_POSTS])]
+def _posts_to_show(posts: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    """The posts a re-check is shown, in thread order. When they don't all fit, unanswered ones go first, then the newest."""
+    ranked = sorted(range(len(posts)), key=lambda i: (not posts[i].get("unanswered"), -i))[:CONTEXT_MAX_THREAD_POSTS]
+    while len(ranked) > 1 and len(json.dumps([posts[i] for i in ranked], separators=(",", ":"))) > max_chars:
+        ranked.pop()
+    return [posts[i] for i in sorted(ranked)]
 
 
 def pending_thread_checks(
@@ -1278,22 +1280,24 @@ def pending_thread_checks(
                 post["unanswered"] = True
         # resolvedBy is a User, so it's null when the gate (an app) resolved the thread.
         person_resolved[finding_id] = bool(thread.get("isResolved")) and bool((thread.get("resolvedBy") or {}).get("login"))
-        pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(
-            {
-                "finding_id": finding_id,
-                "severity": parsed["severity"],
-                "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
-                "body": _truncate(parsed["body"]),
-                "location": parsed["location"],
-                "outdated": bool(thread.get("isOutdated")),
-                "resolved": bool(thread.get("isResolved")),
-                "resolved_trusted": bool(thread.get("resolvedByTrusted")),
-                "posts": _posts_to_show(posts),
-                "seen": latest_human,
-                "standing": {k: latest[k] for k in ("verdict", "severity")} if latest else None,
-                "decider_waiting": any(post.get("unanswered") for post in posts),
-            }
-        )
+        item = {
+            "finding_id": finding_id,
+            "severity": parsed["severity"],
+            "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
+            "body": _truncate(parsed["body"]),
+            "location": parsed["location"],
+            "outdated": bool(thread.get("isOutdated")),
+            "resolved": bool(thread.get("isResolved")),
+            "resolved_trusted": bool(thread.get("resolvedByTrusted")),
+            "posts": [],
+            "seen": latest_human,
+            "standing": {k: latest[k] for k in ("verdict", "severity")} if latest else None,
+            "decider_waiting": any(post.get("unanswered") for post in posts),
+        }
+        # cap_thread_checks never takes an item over its limit, however many runs follow, so make this one fit.
+        room = THREAD_CHECKS_MAX_CHARS - len(json.dumps(item, separators=(",", ":"))) - 3
+        item["posts"] = _posts_to_show(posts, room)
+        pending[LABEL_TO_REVIEWER[parsed["reviewer"]]].append(item)
 
     for reviewer in REVIEWERS:
         pending[reviewer].sort(

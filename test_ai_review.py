@@ -2431,6 +2431,17 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         members = [("alice", "User", "MEMBER", f"Member reply {i}.") for i in range(12)]
         self.assertEqual(self._shown([*members, *chatter]), [(f"Member reply {i}.", True) for i in range(2, 12)])
 
+    def test_long_unanswered_replies_leave_the_thread_small_enough_to_re_check(self):
+        # Each of these characters takes six in the JSON passed between jobs, so four such replies are over the limit.
+        long = [("alice", "User", "MEMBER", str(i) + "\u8a71" * 1999) for i in range(4)]
+        chatter = [("someone", "User", "CONTRIBUTOR", f"Outside reply {i}.") for i in range(10)]
+        self.assertGreater(len(json.dumps(long)), ai_review.THREAD_CHECKS_MAX_CHARS)
+        # The outside replies go first, then the oldest of alice's.
+        self.assertEqual([(text[:10], marked) for text, marked in self._shown([*long, *chatter, ("alice", "User", "MEMBER", "Won't fix.")])],
+                         [(long[i][3][:10], True) for i in (1, 2, 3)] + [("Won't fix.", True)])
+        # The newest is kept however little room there is.
+        self.assertEqual(ai_review._posts_to_show([{"body": "old"}, {"body": "new"}], 0), [{"body": "new"}])
+
     def test_unconfirmed_acceptance_is_retried_then_answered_with_how_to_accept(self):
         replies = [("joshsny", "User", "MEMBER", "Accepting this risk.")]
         wrong, right = self._model(quote="accepting this risk"), self._model(quote="accepting this risk", by="joshsny")

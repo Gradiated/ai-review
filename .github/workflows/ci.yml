@@ -23,6 +23,13 @@ jobs:
           set -euo pipefail
           [[ "$WORKFLOW_REPO" == "Gradiated/ai-review" ]]
           [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+      # RealClaudeCliTests runs this CLI against a stub API on localhost, so it needs no API key.
+      - name: Install the Claude Code CLI version review.yml pins
+        run: |
+          set -euo pipefail
+          CLAUDE_CODE_VERSION=$(python3 -c 'import test_ai_review; print(test_ai_review.pinned_claude_version())')
+          npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          claude --version
       - name: Run unit tests
         run: python3 -m unittest discover -s . -p 'test_*.py' -v
       - name: Validate workflow YAML

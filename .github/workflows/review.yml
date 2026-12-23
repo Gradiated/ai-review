@@ -8,9 +8,12 @@
 #   pull_request_target runs, and skips any reviewer that already completed a
 #   review on the current head commit (unless `force: true` or `/review --force`).
 #   It also collects the PR description and discussion from the PR author and
-#   collaborators, plus earlier AI findings with their thread state and replies, so
-#   reviewers respect accepted risks and won't-fix decisions and later runs are
-#   re-reviews that do not repeat findings already answered or resolved.
+#   collaborators, plus earlier AI findings with their thread state and replies.
+#   Only Codex's review and the re-checks of replies (below) get the discussion: a
+#   re-check gets its finding's thread, and Codex's review gets all of it, so it
+#   respects accepted risks and won't-fix decisions and doesn't repeat findings
+#   already answered or resolved. Claude's `/code-review` gets the commit range but
+#   none of the discussion, so it can raise a settled finding again.
 # - `claude-review` & `codex-review`: run in parallel using the built-in CLI
 #   review commands (`claude --bare -p "/code-review ..."` and
 #   `codex exec review --base ...`) via the tailnet Internal AI Gateway
@@ -35,8 +38,8 @@
 #   first; `follow-up` queues another run for any it left over. A reply another
 #   run already answered on the same commit isn't answered again, and a run
 #   overtaken by a push leaves its answers to the new commit's run (except on
-#   fork and draft PRs, which get no automatic run). `gate` resolves
-#   a withdrawn finding's thread once no newer reply is waiting for a re-check.
+#   fork and draft PRs, which get no automatic run). A withdrawn finding's thread
+#   stays open until a person resolves it.
 name: Gradiated AI Review
 
 on:
@@ -334,7 +337,6 @@ jobs:
           INTERNAL_AI_GATEWAY_BASE_URL: ${{ vars.INTERNAL_AI_GATEWAY_BASE_URL }}
           AI_REVIEW_CLAUDE_MODEL: ${{ vars.AI_REVIEW_CLAUDE_MODEL || 'claude-opus-5-5' }}
           AI_REVIEW_CLAUDE_EFFORT: ${{ vars.AI_REVIEW_CLAUDE_EFFORT || 'high' }}
-          AI_REVIEW_CONTEXT: ${{ needs.prepare.outputs.review_context }}
         run: |
           python3 "$RUNNER_TEMP/review-work/ai_review.py" run-reviewer \
             --reviewer claude \

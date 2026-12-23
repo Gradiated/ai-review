@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import http.server
 import itertools
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -1553,8 +1556,8 @@ class ReviewContextTests(unittest.TestCase):
     def test_review_submission_mentions_context(self):
         primary, _ = ai_review.build_review_submission(
             {
-                "reviewer": "claude",
-                "model": "claude-opus-5-5",
+                "reviewer": "codex",
+                "model": "gpt-6.2-sol",
                 "commit": HEAD,
                 "status": "completed",
                 "summary": "",
@@ -2363,10 +2366,7 @@ FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, pathlib, sys
 log = pathlib.Path(__LOG__)
 args = sys.argv[1:]
-record = {"args": args, "system_append": None}
-if "--append-system-prompt-file" in args:
-    record["system_append"] = pathlib.Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
-log.write_text(json.dumps(record))
+log.write_text(json.dumps({"args": args}))
 print(json.dumps({"is_error": False, "subtype": "success", "result": "```json\n[]\n```"}))
 '''
 
@@ -2531,21 +2531,19 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
         "omitted": 0,
     }
 
-    def test_claude_gets_context_via_system_prompt_file(self):
-        call, result, base = self._run_reviewer("claude", self.CONTEXT)
-        self.assertTrue(call["args"][call["args"].index("-p") + 1].startswith(f"/code-review {base}..."))
-        self.assertIn("Default to approval.", call["system_append"])
-        self.assertIn("second scraper that nobody has configured is P2 at most", call["system_append"])
-        self.assertIn("losing essential alerts can be P1", call["system_append"])
-        self.assertIn("x is always set by load().", call["system_append"])
-        self.assertIn("You are the Claude reviewer.", call["system_append"])
-        self.assertEqual(result["context"], {"findings": 1, "posts": 1})
+    def test_only_codex_review_says_it_took_earlier_findings_into_account(self):
+        summaries = {}
+        for reviewer in ai_review.REVIEWERS:
+            _, result, _ = self._run_reviewer(reviewer, self.CONTEXT)
+            self.assertEqual(result["status"], "completed")
+            summaries[reviewer] = ai_review.build_review_submission(result, {}, "https://example.test/runs/1")[0]["body"]
+        self.assertIn("No issues found", summaries["claude"])
+        self.assertNotIn("into account", summaries["claude"])
+        self.assertIn("_Took 1 earlier finding(s) and 1 post(s) from the PR author and collaborators into account._", summaries["codex"])
 
-        fresh_call, fresh_result, _ = self._run_reviewer("claude", None)
-        self.assertIn("--append-system-prompt-file", fresh_call["args"])
-        self.assertIn("Default to approval.", fresh_call["system_append"])
-        self.assertNotIn("<prior_review_context>", fresh_call["system_append"])
-        self.assertNotIn("context", fresh_result)
+    def test_claude_reviews_the_commit_range(self):
+        call, _, base = self._run_reviewer("claude", None)
+        self.assertTrue(call["args"][call["args"].index("-p") + 1].startswith(f"/code-review {base}..."))
 
     def test_codex_gets_context_as_custom_review_prompt(self):
         call, result, base = self._run_reviewer("codex", self.CONTEXT)
@@ -2563,6 +2561,104 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
         self.assertIn(f"--base={fresh_base}", fresh_call["args"])
         self.assertNotIn("-", fresh_call["args"])
         self.assertIsNone(fresh_call["stdin"])
+
+
+def pinned_claude_version() -> str:
+    """The Claude CLI version review.yml installs. ci.yml installs the same one for RealClaudeCliTests."""
+    workflow = (ROOT / ".github/workflows/review.yml").read_text(encoding="utf-8")
+    return re.search(r'claude_code_version:.*?default: "([^"]+)"', workflow, re.S).group(1)
+
+
+class StubApi(http.server.BaseHTTPRequestHandler):
+    """Messages API that records each request and streams back `server.reply`."""
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(request)
+        usage = {"input_tokens": 1, "output_tokens": 1}
+        message = {"id": "msg_1", "type": "message", "role": "assistant", "model": request["model"], "content": [], "usage": usage}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in (
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": self.server.reply}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
+            {"type": "message_stop"},
+        ):
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class RealClaudeCliTests(unittest.TestCase):
+    """What the pinned Claude CLI really sends to the model. A fake CLI can't show what the real one drops."""
+
+    @classmethod
+    def setUpClass(cls):
+        pinned = pinned_claude_version()
+        try:
+            found = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        except OSError:  # Not installed, or installed without its native binary.
+            found = ""
+        if found.split(" ")[0] != pinned:
+            problem = f"needs Claude CLI {pinned} on PATH, found {found or 'none that runs'}"
+            if os.environ.get("CI"):
+                raise AssertionError(problem)
+            raise unittest.SkipTest(problem)
+
+    def _call(self, run, reply: str, **kwargs):
+        """Run one of ai_review's Claude calls against the stub. Returns its result and the prompt the model got."""
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubApi)
+        self.addCleanup(server.server_close)
+        server.reply, server.requests = reply, []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        # The CLI also contacts api.anthropic.com, whatever its base URL. As its proxy, the stub refuses that.
+        claude_env = ai_review._claude_env
+        with (
+            tempfile.TemporaryDirectory() as checkout,
+            mock.patch.object(ai_review, "_claude_env", lambda *args: {**claude_env(*args), "HTTPS_PROXY": url}),
+        ):
+            result = run(
+                checkout=Path(checkout), gateway_url=url, api_key="stub", model="claude-opus-5-5", effort="high", timeout_s=60, **kwargs
+            )
+        [request] = server.requests
+        contents = [message["content"] for message in request["messages"]]
+        return result, "\n".join(c if isinstance(c, str) else "\n".join(block.get("text", "") for block in c) for c in contents)
+
+    def test_review_request_has_the_code_review_instructions_and_commit_range(self):
+        finding = {"file": "app.py", "line": 1, "summary": "Crashes on None.", "failure_scenario": "x=None", "severity": "important"}
+        result, prompt = self._call(ai_review._run_claude, json.dumps([finding]), diff_range=f"{OLD}...{HEAD}")
+        self.assertIn(f"{OLD}...{HEAD}", prompt)
+        # The output format and labels parse_claude_output reads come only from the instructions.
+        for name in ('"failure_scenario"', "`important`", "`pre_existing`", "`nit`"):
+            self.assertIn(name, prompt)
+        self.assertEqual([(f["file"], f["severity"]) for f in result["findings"]], [("app.py", "P1")])
+
+    def test_recheck_request_has_the_finding_the_replies_and_the_severity_rules(self):
+        item = {
+            "severity": "P1",
+            "title": "Null deref",
+            "body": "cfg may be None.",
+            "posts": [
+                {"author": "alice", "role": "member", "body": "cfg is always set by load()."},
+                {"author": "bob", "role": "outside contributor", "body": "I still see it crash."},
+            ],
+        }
+        check = {"response": "dispute", "acceptance_quote": "", "accepted_by": "", "verdict": "keep", "severity": "P2", "reply": "Bounded."}
+        result, prompt = self._call(
+            ai_review._run_claude_thread_check,
+            json.dumps(check),
+            prompt=ai_review.render_thread_check_prompt(item, "claude", head_sha=HEAD, merge_base=OLD),
+        )
+        for text in ("Null deref", "cfg may be None.", "cfg is always set by load().", "I still see it crash.", ai_review.CLAUDE_RUBRIC):
+            self.assertIn(text, prompt)
+        self.assertEqual(result, check)
 
 
 class ResolvedFindingTests(GhHarness, unittest.TestCase):

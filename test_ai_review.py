@@ -1491,7 +1491,7 @@ class ReviewContextTests(unittest.TestCase):
             return ("joshsny", "User", association, body)
 
         threads = [finding("Unanswered", r, s) for r in ("codex", "claude") for s in ("P0", "P1") for _ in range(3)]
-        threads += [finding("Accepted", "codex", "P2", [reply("Won't fix."), reply("Thanks.")]) for _ in range(3)]
+        threads += [finding("Accepted", "codex", "P2", [reply("Won't fix."), reply("Thanks. " + "x" * 400)]) for _ in range(3)]
         threads += [finding("Accepted", "codex", "P1", [reply("Not worth it."), self._codex_recheck("withdraw", accepted=True)]) for _ in range(2)]
         # An outside contributor can't make a decision, so this only counts as an answer.
         threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(25)]
@@ -1514,10 +1514,13 @@ class ReviewContextTests(unittest.TestCase):
         # These don't fit in full, so they're shortened and nothing else is shown.
         matters = {"Unanswered": 12, "Accepted": 5, "Accepting": 1, "Answered": 25}
         self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS), matters)
-        # With room for only some of those, decisions come before other answers.
-        kept = self._kept_over_the_limit(14000)
-        self.assertIn(kept["Answered"], range(1, 25))
-        self.assertEqual(kept, {**matters, "Answered": kept["Answered"]})
+        # With room for only some of those, decisions come before other answers, whatever would fit.
+        for max_chars in range(5000, 16000, 250):
+            kept = self._kept_over_the_limit(max_chars)
+            decisions = kept["Accepted"] + kept["Accepting"]
+            self.assertEqual(sum(kept.values()), kept["Unanswered"] + decisions + kept["Answered"])
+            self.assertTrue(kept["Unanswered"] == 12 or not decisions, kept)
+            self.assertTrue(decisions == 6 or not kept["Answered"], kept)
 
     def test_context_over_the_limit_shortens_what_matters_before_leaving_it_out(self):
         def finding(i: int, kind: str, severity: str = "P1", **kwargs) -> dict:
@@ -1534,7 +1537,7 @@ class ReviewContextTests(unittest.TestCase):
         def settled(decision: str) -> list[tuple]:
             return [member(f"Rare. {long[:900]} So {decision}. {long[:500]} It's a low risk. {long[:300]}"), member(f"Thanks. {long}")]
 
-        decisions = ["we won't fix it", "ignore this", "leaving as is"] * 2
+        decisions = ["we won't fix it", "we won’t fix it", "we will not fix it", "it's not worth fixing", "ignore this", "leaving as is"]
         threads = [finding(i, "Unanswered") for i in range(30)]
         threads += [finding(i, "Standing", replies=standing) for i in range(30, 36)]
         threads += [finding(i, "Settled", "P2", replies=settled(decision)) for i, decision in enumerate(decisions, 36)]
@@ -1573,7 +1576,8 @@ class ReviewContextTests(unittest.TestCase):
         reply = ("alice", "User", "MEMBER", "Handled upstream.")
         # Uncleared blockers of every kind take turns; the ones only in a review summary have no thread.
         reviews = [{**self._summary_review(n, MID, finding(n, "Summary")), "submitted_at": day(n)} for n in range(1, 28, 3)]
-        threads = [thread(n, "Unanswered") for n in range(2, 28, 3)]
+        # An outside contributor resolving a thread doesn't clear the finding.
+        threads = [thread(n, "Unanswered", resolved=n % 2 == 0, resolved_by="stranger") for n in range(2, 28, 3)]
         threads += [thread(n, "Standing", replies=[reply, self._codex_recheck("keep")]) for n in range(3, 28, 3)]
         # These are newer, but a re-check or a person has cleared them, or they aren't findings.
         threads += [

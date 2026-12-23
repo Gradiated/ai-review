@@ -115,7 +115,7 @@ CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what 
 CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
 # Posts that read like a decision about an issue are kept ahead of other posts when the context is trimmed.
 DECISION_RE = re.compile(
-    r"\b(?:accept(?:s|ed|ing)?|risks?|won'?t fix|wontfix|not (?:going to|gonna) fix|intentional(?:ly)?|"
+    r"\b(?:accept(?:s|ed|ing|able)?|risks?|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
     r"by design|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|trade-?offs?|defer(?:red)?|"
     r"separate PR|later PR|tracked|ticket|ignor(?:e|ing) (?:this|it)|leav(?:e|ing)(?: this| it)? as[- ]is)\b",
     re.IGNORECASE,

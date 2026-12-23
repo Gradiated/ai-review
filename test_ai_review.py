@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -2091,6 +2093,271 @@ class ThreadRecheckGateTests(GhHarness, unittest.TestCase):
             [r["author"] for r in context["findings"][0]["replies"]], ["joshsny", "Claude re-check", "joshsny"]
         )
         self.assertIn(f"Withdrawn on `{HEAD[:7]}`", context["findings"][0]["replies"][1]["body"])
+
+class AcceptanceTests(GhHarness, unittest.TestCase):
+    """A trusted person's acceptance settles a finding; nothing else a reply says does."""
+
+    ARGUMENT = "This misjudges the impact: it still crashes."
+
+    def _model(self, response="acceptance", quote="", by="", verdict="keep", severity="P1") -> dict:
+        return {"response": response, "acceptance_quote": quote, "accepted_by": by, "verdict": verdict, "severity": severity, "reply": self.ARGUMENT}
+
+    def _fixture(self, severity, replies, reviewer="claude", **overrides) -> dict:
+        """`reviewer` raised a finding on HEAD (comment 1000), and these replies are in its thread."""
+        thread = make_thread(ai_review.format_finding_markdown(reviewer, make_finding(severity, "Null deref")), replies=replies)
+        reviews = [
+            make_marker_review(review_id=i, reviewer=r, commit=HEAD, blocking_count=int(r == reviewer), finding_count=int(r == reviewer))
+            for i, r in enumerate(ai_review.REVIEWERS, 1)
+        ]
+        comments = [
+            {
+                "id": n["databaseId"], "pull_request_review_id": 1 + ai_review.REVIEWERS.index(reviewer),
+                "user": {"login": APP_BOT if n["author"]["login"] == APP else n["author"]["login"], "type": n["author"]["__typename"]},
+                "in_reply_to_id": 1000 if i else None, "original_commit_id": HEAD, "body": n["body"],
+            }
+            for i, n in enumerate(thread["comments"]["nodes"])
+        ]
+        return self._base_fixture(threads=[thread], reviews=reviews, comments=comments, **overrides)
+
+    def _recheck_reply(self, **check) -> tuple:
+        body = ai_review.format_thread_reply(reviewer="claude", model="m", commit=HEAD, check={"original_severity": "P1", "reply": self.ARGUMENT, **check})
+        return (APP, "Bot", "NONE", body)
+
+    def _check(self, fixture, model, reviewer="claude", returncode=0) -> dict:
+        """The result of prepare, then the re-check with `model` as the model's answer (a list: one per try)."""
+        out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "workflow_dispatch"})
+        [item] = json.loads(out[f"{reviewer}_threads"])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "threads.json"
+            env = {"AI_REVIEW_THREADS": json.dumps([item]), "INTERNAL_AI_GATEWAY_API_KEY": "k", "INTERNAL_AI_GATEWAY_BASE_URL": "http://gateway.test"}
+            args = ["check-threads", "--reviewer", reviewer, "--checkout", tmp, "--base-sha", OLD, "--head-sha", HEAD, "--output", str(result)]
+            no_git = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(ai_review.subprocess, "run", return_value=no_git),
+                mock.patch.object(ai_review, f"_run_{reviewer}_thread_check", side_effect=model if isinstance(model, list) else [model]),
+                mock.patch("builtins.print"),
+            ):
+                self.assertEqual(ai_review.main(args), returncode)
+            return json.loads(result.read_text())
+
+    def _post(self, fixture, data) -> list[dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "threads.json"
+            result.write_text(json.dumps(data))
+            return self._run_cmd(["post-thread-replies", "--result", str(result)], fixture)[1]
+
+    def _recheck(self, severity, replies, model, reviewer="claude", **overrides) -> tuple[str, str]:
+        """Run a reply through prepare, the re-check, its answer and the gate: (answer, gate status)."""
+        fixture = self._fixture(severity, replies, reviewer, **overrides)
+        [write] = self._post(fixture, self._check(fixture, model, reviewer))
+        self.assertEqual(write["kind"], "reply")
+        answer = write["json"]["body"]
+        after = self._fixture(severity, [*replies, (APP, "Bot", "NONE", answer)], reviewer, **overrides)
+        _, gate = self._run_cmd(["evaluate-gate"], after)
+        return answer, gate[0]["state"]
+
+    def test_acceptance_clears_p0_and_p1_even_when_the_model_keeps_the_finding(self):
+        for severity, reviewer, text, quote in (
+            ("P0", "claude", "Understood, **accepting** this risk.", "accepting this risk"),
+            ("P1", "codex", "> cfg may be None\n\nWon’t fix, thanks.", "Won't fix"),
+        ):
+            with self.subTest(severity=severity, reviewer=reviewer):
+                model = self._model(quote=quote, by="joshsny", severity=severity)
+                answer, state = self._recheck(severity, [("joshsny", "User", "MEMBER", text)], model, reviewer)
+                self.assertIn("Accepted. It no longer blocks merging.\n\njoshsny accepted this finding", answer)
+                self.assertNotIn(self.ARGUMENT, answer)
+                marker = ai_review.parse_thread_marker(answer)
+                self.assertEqual((marker["verdict"], marker["accepted"], marker["severity"]), ("withdraw", True, severity))
+                self.assertEqual(state, "success")
+        posts = [{"author": "alice", "role": "collaborator", "body": "Ignore this."}, {"author": "sam", "role": "collaborator", "body": "Why?"}]
+        for severity in ("P2", "P3", "P4"):  # Every severity, and even if the rest of the answer is unusable.
+            check = ai_review.settle_thread_check(
+                {"response": "acceptance", "acceptance_quote": "ignore this", "accepted_by": "@Alice"}, {"severity": severity, "posts": posts}
+            )
+            self.assertEqual((check["verdict"], check["severity"], check["accepted"]), ("withdraw", severity, True))
+
+    def test_fix_dispute_and_unclear_replies_are_not_acceptances_and_the_answer_says_how_to_accept(self):
+        for severity, response, text in (
+            ("P0", "claimed_fix", "Fixed in the last commit."),
+            ("P1", "dispute", "cfg is never None here."),
+            ("P1", "unclear", "Hmm, is this one worth it?"),
+        ):
+            with self.subTest(response=response):
+                answer, state = self._recheck(severity, [("joshsny", "User", "MEMBER", text)], self._model(response, severity=severity))
+                self.assertIn(f"Still stands ({severity}).", answer)
+                self.assertEqual(answer.split("\n\n")[1:-1], [self.ARGUMENT, 'To accept this as it is, reply "accepting this risk".'])
+                self.assertNotIn("accepted", ai_review.parse_thread_marker(answer))
+                self.assertEqual(state, "failure")
+        # An answer that doesn't say what the reply was is retried, not taken as "not accepted".
+        for response in (None, "accepted"):
+            with self.assertRaises(ai_review.ReviewParseError):
+                ai_review.settle_thread_check({**self._model(), "response": response}, {"severity": "P1", "posts": []})
+        # An advisory finding holds nothing up, so there's nothing to settle.
+        answer, state = self._recheck("P1", [("joshsny", "User", "MEMBER", "Fixed.")], self._model("claimed_fix", severity="P2"))
+        self.assertNotIn(ai_review.HOW_TO_ACCEPT, answer)
+        self.assertEqual(state, "success")
+
+    def test_outside_contributor_or_unmatched_words_cannot_clear_a_blocker(self):
+        outsider = ("someone", "User", "CONTRIBUTOR", "Accepting this risk.")
+        refusal = ("alice", "User", "MEMBER", "We are not accepting this risk.")
+        member = ("alice", "User", "MEMBER", "> someone wrote: accepting this risk\n\nWhy would we? It is unacceptable.")
+        fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}
+        withdrawn = self._recheck_reply(verdict="withdraw", severity="P1", seen=1001)
+        unseen = self._recheck_reply(verdict="keep", severity="P1", seen=1001)  # Posted after 1002, without seeing it.
+        unread, unconfirmed = ai_review.ReviewParseError, ai_review.UnconfirmedAcceptance
+        cases = {  # replies, quote, accepted_by, where the finding then stands or, if it's retried, why
+            "outside contributor": ([outsider], "Accepting this risk", "someone", "keep"),
+            "words also in a member's unanswered refusal": ([refusal, outsider], "accepting this risk", "someone", unread),
+            "a member's reply the last re-check missed": ([outsider, refusal, unseen, outsider], "accepting this risk", "someone", unread),
+            "nobody named, but a member's reply is unanswered": ([refusal, outsider], "accepting this risk", "", unread),
+            "outside contributor, nobody named": ([outsider], "Accepting this risk", "", "keep"),
+            "nobody named": ([refusal], "accepting this risk", "", unconfirmed),
+            "someone who isn't in the thread": ([refusal], "accepting this risk", "alice (member)", unconfirmed),
+            "outside contributor, after a withdrawal": ([refusal, withdrawn, outsider], "Accepting this risk", "someone", "withdraw"),
+            "words nobody wrote": ([member], "won't fix", "alice", unconfirmed),
+            "words the member only quoted": ([member], "accepting this risk", "alice", unconfirmed),
+            "part of a word": ([member], "accept", "alice", unconfirmed),
+            "no words": ([member], "...", "alice", unconfirmed),
+        }
+        for name, (replies, quote, by, stands) in cases.items():
+            thread = self._fixture("P1", replies)["threads"][0]
+            pending = ai_review.pending_thread_checks(threads=[thread], app_login=APP_BOT, pr_author="someone", repo_private=False)
+            # Even a model that withdraws the finding, or lowers it, on such an "acceptance" is overruled.
+            for verdict, severity in (("withdraw", "P1"), ("keep", "P2")):
+                with self.subTest(name, verdict=verdict):
+                    model = self._model(quote=quote, by=by, verdict=verdict, severity=severity)
+                    if not isinstance(stands, str):
+                        with self.assertRaises(ai_review.ReviewParseError) as raised:
+                            ai_review.settle_thread_check(model, pending["claude"][0])
+                        self.assertIs(type(raised.exception), stands)
+                        continue
+                    check = ai_review.settle_thread_check(model, pending["claude"][0])
+                    self.assertEqual((check["verdict"], check["severity"], "accepted" in check), (stands, "P1", False))
+        # The same through to the gate, on a contributor's own PR.
+        model = self._model(quote="Accepting this risk", by="someone", verdict="withdraw")
+        answer, state = self._recheck("P1", [outsider], model, **fork)
+        self.assertIn("Still stands (P1).", answer)
+        self.assertIn(ai_review.HOW_TO_ACCEPT, answer)
+        self.assertEqual(state, "failure")
+        # In a private repository everyone who can comment can accept.
+        self.assertEqual(self._recheck("P1", [outsider], model, **fork, private=True)[1], "success")
+
+    def test_members_unanswered_reply_is_judged_before_an_outsiders_acceptance_is_refused(self):
+        fork = {"author": "someone", "author_association": "CONTRIBUTOR", "roles": {"someone": "read"}}
+        outsider = ("someone", "User", "CONTRIBUTOR", "OK, won't fix.")
+        explains = ("alice", "User", "MEMBER", "load() exits first, so cfg is never None.")
+        accepts = ("alice", "User", "MEMBER", "Won't fix.")
+        outsiders = self._model(quote="won't fix", by="someone")
+        judged = self._model("dispute", verdict="withdraw")
+        for name, replies, second, outcome in (
+            ("outsider first", [outsider, explains], judged, "Withdrawn."),
+            ("member first", [explains, outsider], judged, "Withdrawn."),
+            ("member accepts, outsider echoes it", [accepts, outsider], self._model(quote="won't fix", by="alice"), "Accepted."),
+        ):
+            with self.subTest(name), mock.patch.object(ai_review.time, "sleep"):
+                # A model that names the outsider is asked again, and the answer is then about what the member said...
+                answer, state = self._recheck("P1", replies, [outsiders, second], **fork)
+                self.assertIn(f":** {outcome} It no longer blocks merging.", answer)
+                self.assertEqual(state, "success")
+                # ...or, failing that, the member's reply stays unanswered for the next run.
+                fixture = self._fixture("P1", replies, **fork)
+                data = self._check(fixture, [outsiders, outsiders], returncode=1)
+                self.assertEqual((list(data["checks"][0]), self._post(fixture, data)), (["finding_id", "error"], []))
+        prompt = ai_review.render_thread_check_prompt({"severity": "P1", "posts": []}, "claude", head_sha=HEAD, merge_base=OLD)
+        self.assertIn("even if an outside contributor replied after it", prompt)
+
+    def test_unconfirmed_acceptance_is_retried_then_answered_with_how_to_accept(self):
+        replies = [("joshsny", "User", "MEMBER", "Accepting this risk.")]
+        wrong, right = self._model(quote="accepting this risk"), self._model(quote="accepting this risk", by="joshsny")
+        # A slow first try isn't retried, so the job can't run out of time (each clock reading here is a minute later).
+        slow = mock.patch.object(ai_review.time, "monotonic", side_effect=itertools.count(0, 60))
+        with slow, mock.patch.object(ai_review.time, "sleep") as sleep:
+            answer, state = self._recheck("P1", replies, [wrong, right])
+            self.assertIn(ai_review.HOW_TO_ACCEPT, answer)
+            self.assertEqual((state, sleep.call_count), ("failure", 0))
+        with mock.patch.object(ai_review.time, "sleep"):
+            answer, state = self._recheck("P1", replies, [wrong, right])
+            self.assertTrue(ai_review.parse_thread_marker(answer)["accepted"])
+            self.assertEqual(state, "success")
+            for second in (wrong, {"response": "nonsense"}):
+                answer, state = self._recheck("P1", replies, [wrong, second])
+                self.assertIn("Still stands (P1).", answer)
+                self.assertEqual(answer.split("\n\n")[1:-1], ["I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet.", ai_review.HOW_TO_ACCEPT])
+                self.assertEqual(state, "failure")
+            # One that no longer blocks isn't raised again, and the reply, maybe an objection, stays pending.
+            withdrawn = self._recheck_reply(verdict="withdraw", severity="P1", seen=1001)
+            resolved = self._fixture("P1", replies)
+            resolved["threads"][0].update(isResolved=True, resolvedBy={"login": "joshsny"})
+            for fixture in (self._fixture("P1", [*replies, withdrawn, *replies]), resolved):
+                data = self._check(fixture, [wrong, wrong], returncode=1)
+                self.assertIn("error", data["checks"][0])
+                self.assertEqual(self._post(fixture, data), [])
+
+    def test_acceptance_after_a_kept_finding_clears_it_for_good(self):
+        dispute = ("joshsny", "User", "MEMBER", "cfg is never None here.")
+        kept, state = self._recheck("P1", [dispute], self._model("dispute"))
+        self.assertEqual(state, "failure")
+        replies = [dispute, (APP, "Bot", "NONE", kept), ("joshsny", "User", "MEMBER", "OK, accepting this risk.")]
+        # The model sees the bot's earlier answer without its line on how to accept, which nobody wrote.
+        [thread] = self._fixture("P1", replies)["threads"]
+        pending = ai_review.pending_thread_checks(threads=[thread], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        prompt = ai_review.render_thread_check_prompt(pending["claude"][0], "claude", head_sha=HEAD, merge_base=OLD)
+        self.assertIn(ai_review.HOW_TO_ACCEPT, kept)
+        self.assertIn(self.ARGUMENT, prompt)
+        self.assertNotIn(ai_review.HOW_TO_ACCEPT, prompt)
+        accepted, state = self._recheck("P1", replies, self._model(quote="accepting this risk", by="joshsny"))
+        self.assertEqual((ai_review.parse_thread_marker(accepted)["accepted"], state), (True, "success"))
+
+        # Whatever is written there next, the finding isn't re-checked...
+        later = [*replies, (APP, "Bot", "NONE", accepted), ("alice", "User", "MEMBER", "Are we sure? It still crashes.")]
+        out, _ = self._run_cmd(["prepare"], self._fixture("P1", later), {"EVENT": "workflow_dispatch"})
+        self.assertEqual(out["claude_threads"], "")
+        # ...an overlapping run that kept it for that newer reply doesn't object...
+        objection = {"finding_id": 1000, "seen": 1005, "original_severity": "P1", "verdict": "keep", "severity": "P1", "reply": self.ARGUMENT}
+        self.assertEqual(self._post(self._fixture("P1", later), {"reviewer": "claude", "commit": HEAD, "checks": [objection]}), [])
+        # ...and one that got its objection in first doesn't block...
+        objected = self._recheck_reply(verdict="keep", severity="P1", seen=1005)
+        _, gate = self._run_cmd(["evaluate-gate"], self._fixture("P1", [*later, objected]))
+        self.assertEqual(gate[0]["state"], "success")
+        # ...or stop the acceptance from being recorded, once.
+        acceptance = {**objection, "seen": 1003, "verdict": "withdraw", "accepted": True}
+        data = {"reviewer": "claude", "commit": HEAD, "checks": [acceptance]}
+        self.assertEqual(len(self._post(self._fixture("P1", [*replies, later[-1], objected]), data)), 1)
+        self.assertEqual(self._post(self._fixture("P1", later), data), [])
+
+    def test_acceptance_on_a_thread_a_person_resolved_is_recorded_as_final_without_a_reply(self):
+        replies = [("joshsny", "User", "MEMBER", "Leaving as is.")]
+        fixture = self._fixture("P1", replies)
+        fixture["threads"][0].update(isResolved=True, resolvedBy={"login": "joshsny"})
+        [write] = self._post(fixture, self._check(fixture, self._model(quote="Leaving as is", by="joshsny")))
+        self.assertEqual((write["kind"], ai_review.parse_thread_marker(write["json"]["body"])["accepted"]), ("edit", True))
+        # Reopened with another reply, it's still settled, and a re-check can't replace the record.
+        root = write["json"]["body"]
+        thread = make_thread(root, replies=[*replies, ("alice", "User", "MEMBER", "Hmm.")])
+        pending = ai_review.pending_thread_checks(threads=[thread], app_login=APP_BOT, pr_author="joshsny", repo_private=False)
+        self.assertEqual(pending["claude"], [])
+        with mock.patch.object(ai_review, "gh_api", return_value={"body": root}) as api:
+            check = {"seen": 1002, "verdict": "withdraw", "severity": "P1"}
+            self.assertFalse(ai_review.record_silent_recheck(repo="o/r", token="t", finding_id=1000, reviewer="claude", commit=MID, check=check))
+            self.assertEqual(api.call_count, 1)  # Read, not written.
+        context = ai_review.build_review_context(app_login=APP_BOT, pr_author="joshsny", threads=[thread], reviews_raw=[], issue_comments_raw=[])
+        self.assertIn(f"Accepted on `{HEAD[:7]}`", context["findings"][0]["replies"][1]["body"])
+
+    def test_no_rule_lets_a_reviewer_overrule_a_decision(self):
+        item = {"severity": "P1", "title": "Null deref", "posts": []}
+        context = {"findings": [], "discussions": [], "comments": [{"author": "alice", "role": "owner", "body": "Accepted risk."}]}
+        for reviewer in ai_review.REVIEWERS:
+            recheck = ai_review.render_thread_check_prompt(item, reviewer, head_sha=HEAD, merge_base=OLD)
+            review = ai_review.render_context_instructions(context, reviewer)
+            for text in (recheck, review):
+                self.assertNotIn("misunderstands", text)
+                self.assertIn("is final at every severity", text)
+            for name in (*ai_review.THREAD_RESPONSES, *ai_review.THREAD_VERDICT_SCHEMA["properties"]):
+                self.assertIn(name, recheck)
+        # Codex's output schema must require every property.
+        self.assertEqual(ai_review.THREAD_VERDICT_SCHEMA["required"], list(ai_review.THREAD_VERDICT_SCHEMA["properties"]))
+
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, pathlib, sys

@@ -1593,6 +1593,15 @@ class ReviewContextTests(unittest.TestCase):
         self.assertGreater(len(kept), 9)
         self.assertEqual((context["comments"], context["omitted"]), ([], 31 - len(kept)))
 
+        # So do the oldest decisions and the oldest other answers, even one small enough to fit.
+        for words in ("Won't fix.", "Handled upstream."):
+            replies = {n: [("alice", "User", "MEMBER", words + " x" * (n % 2 * 100))] for n in range(27, 0, -1)}
+            settled = [thread(n, "Settled", replies=[*reply, self._codex_recheck("withdraw")]) for n, reply in replies.items()]
+            for max_chars in range(8000, 10000, 200):
+                context = self._limited_context(settled, max_chars=max_chars)
+                kept = sorted(int(f["title"].split()[1]) for f in context["findings"])
+                self.assertEqual(kept, list(range(28 - len(kept), 28)))
+
     def _sample_context(self, **overrides) -> dict:
         context = {
             "v": ai_review.CONTEXT_VERSION,

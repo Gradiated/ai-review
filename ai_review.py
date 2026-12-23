@@ -113,6 +113,7 @@ CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
 CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
+QUOTED_LINE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)  # Text a post quotes, which isn't its author's.
 # Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing|able)?|risks?|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
@@ -786,17 +787,22 @@ def _is_decision(post: dict[str, str]) -> bool:
 def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
     """A post cut to its first `cut` characters, plus the words around each later phrase that reads like a decision.
 
-    Only someone who can make a decision gets those extra words.
+    Only someone who can make a decision gets those extra words. Text they quote isn't theirs, so phrases in it
+    don't count, and each kept part starts on its own line and outside a quote, so that whose words they are stays clear.
     """
     text = post["body"]
     spans = [(0, cut)]
+    quotes = [match.span() for match in QUOTED_LINE_RE.finditer(text)]
     for match in DECISION_RE.finditer(text) if _can_decide(post["role"]) else ():
-        start, end = match.start() - CONTEXT_DECISION_MARGIN, match.end() + CONTEXT_DECISION_MARGIN
+        if any(start <= match.start() < end for start, end in quotes):
+            continue
+        start = max([match.start() - CONTEXT_DECISION_MARGIN, *(end for _, end in quotes if end <= match.start())])
+        end = match.end() + CONTEXT_DECISION_MARGIN
         if start <= spans[-1][1]:
             spans[-1] = (spans[-1][0], max(spans[-1][1], end))
         else:
             spans.append((start, end))
-    body = " … ".join(text[start:end].strip() for start, end in spans)
+    body = "\n…\n".join(text[start:end].strip() for start, end in spans)
     return {**post, "body": body if spans[-1][1] >= len(text) else f"{body}…"}
 
 
@@ -1582,7 +1588,7 @@ def _read_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
         return str(post.get("author") or "").lower() == login
 
     def has_words(post: dict[str, Any]) -> bool:
-        own_text = re.sub(r"^\s*>.*$", "", str(post.get("body") or ""), flags=re.MULTILINE)
+        own_text = QUOTED_LINE_RE.sub("", str(post.get("body") or ""))
         return bool(words) and f" {words} " in f" {_plain_words(own_text)} "
 
     roles = [str(post.get("role") or "") for post in posts]

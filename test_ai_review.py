@@ -1558,10 +1558,40 @@ class ReviewContextTests(unittest.TestCase):
             self.assertTrue(latest.startswith("See above."))
         for f, words in zip(findings[36:], decisions):
             decision, latest = (r["body"] for r in f["replies"])
-            self.assertRegex(decision, rf"^Rare\. y+ … y+ So {words}\. y+ … y+ It's a low risk\. y+…$")
+            self.assertRegex(decision, rf"^Rare\. y+\n…\ny+ So {words}\. y+\n…\ny+ It's a low risk\. y+…$")
             self.assertTrue(latest.startswith("Thanks."))
         [discussion] = context["discussions"]
         self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "Unsure.", "By design.", "Thanks."])
+
+    def test_context_shortens_replies_only_as_far_as_needed(self):
+        text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
+        threads = [make_thread(text, replies=[("alice", "User", "MEMBER", "y" * 2000)]) for _ in range(5)]
+        threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
+        for max_chars, longest in ((10000, 2000), (8000, 1600), (6000, 1200)):
+            context = self._limited_context(threads, max_chars=max_chars)
+            self.assertEqual([f["title"] for f in context["findings"]], ["Race"] * 5)
+            # One step less shortening, 20 characters off each reply, wouldn't have fitted.
+            self.assertGreater(len(json.dumps(context, separators=(",", ":"))), max_chars - 5 * 20 - 5)
+            self.assertLess(len(context["findings"][0]["replies"][0]["body"]), longest)
+
+    def test_shortened_replies_keep_only_their_authors_own_decisions(self):
+        long = "y" * 1500
+        replies = {
+            "their own": ("MEMBER", f"Rare. {long} So we won't fix it."),
+            "an outsider's": ("NONE", f"Rare. {long} So please accept the risk."),
+            "quoted": ("MEMBER", f"I read this:\n\n> Rare. {long} So we can accept the risk.\n\nNo, please fix it."),
+            "after a quote": ("MEMBER", f"> Rare. {long} Is it worth it?\n\nWe won't fix it."),
+        }
+        text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
+        threads = [make_thread(text, replies=[("joshsny", "User", role, body)]) for role, body in replies.values()]
+        threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
+        context = self._limited_context(threads, max_chars=4000)
+        shown = dict(zip(replies, (f["replies"][0]["body"] for f in context["findings"])))
+        self.assertRegex(shown["their own"], r"^Rare\. y+\n…\ny+ So we won't fix it\.$")
+        self.assertRegex(shown["an outsider's"], r"^Rare\. y+…$")
+        self.assertRegex(shown["quoted"], r"^I read this:\n\n> Rare\. y+…$")
+        # Their words don't run on from the quote, and none of the quote is shown as theirs.
+        self.assertRegex(shown["after a quote"], r"^> Rare\. y+\n…\nWe won't fix it\.$")
 
     def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
         def day(n: int) -> str:

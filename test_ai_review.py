@@ -1238,6 +1238,7 @@ def make_thread(
     first_type: str = "Bot",
     first_association: str = "NONE",
     first_id: int = 1000,
+    created_at: str = "2026-11-01T00:00:00Z",
 ) -> dict:
     """A GraphQL reviewThreads node; replies are (login, __typename, authorAssociation, body).
 
@@ -1249,7 +1250,7 @@ def make_thread(
             "author": {"login": first_author, "__typename": first_type},
             "authorAssociation": first_association,
             "body": first_body,
-            "createdAt": "2026-11-01T00:00:00Z",
+            "createdAt": created_at,
             "originalCommit": {"oid": MID},
         }
     ]
@@ -1260,7 +1261,7 @@ def make_thread(
                 "author": {"login": login, "__typename": user_type},
                 "authorAssociation": association,
                 "body": body,
-                "createdAt": "2026-11-01T00:00:00Z",
+                "createdAt": created_at,
                 "originalCommit": {"oid": MID},
             }
         )
@@ -1456,49 +1457,128 @@ class ReviewContextTests(unittest.TestCase):
         )
         self.assertEqual(context["omitted"], 13)
 
-    def _kept_over_the_limit(self, max_chars: int) -> collections.Counter:
-        """What is kept, by kind, of a PR whose oldest findings are its 12 unanswered blockers.
-
-        Items are about the same size, so none slips into room a more important one left.
-        """
-
-        def finding(kind: str, reviewer: str, severity: str, length: int, replies=()) -> dict:
-            text = ai_review.format_finding_markdown(reviewer, make_finding(severity, kind, body="x" * length))
-            return make_thread(text, replies=replies)
-
-        def comment(day: int, body: str) -> dict:
-            return {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": body.ljust(1250, "."), "created_at": f"2026-12-{day:02}T00:00:00Z"}
-
-        reply = ("joshsny", "User", "OWNER", "Not reachable: validated in parse(). " + "x" * 500)
-        threads = [finding("Unanswered", r, s, 1100) for r in ("codex", "claude") for s in ("P0", "P1") for _ in range(3)]
-        threads += [finding("Answered", "codex", "P1", 500, [reply]) for _ in range(30)]
-        threads += [finding("Advisory", "codex", "P2", 1100) for _ in range(20)]
-        comments = [comment(1, "Accepting the risk of stale reads.")]
-        comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
+    def _limited_context(self, threads, *, reviews=(), comments=(), max_chars=ai_review.CONTEXT_MAX_CHARS) -> dict:
         context = ai_review.build_review_context(
             app_login=APP_BOT,
             pr_author="joshsny",
             pr_description="Adds retries.",
             threads=threads,
-            reviews_raw=[],
-            issue_comments_raw=comments,
+            reviews_raw=list(reviews),
+            issue_comments_raw=list(comments),
             max_chars=max_chars,
         )
         self.assertLessEqual(len(json.dumps(context, separators=(",", ":"))), max_chars)
+        self.assertGreater(context["omitted"], 0)
         self.assertEqual(context["description"]["body"], "Adds retries.")
+        return context
+
+    @staticmethod
+    def _codex_recheck(verdict: str, severity: str = "P1", reply: str = "Checked.", accepted: bool = False) -> tuple:
+        check = {"original_severity": "P1", "verdict": verdict, "severity": severity, "reply": reply, "seen": 10**6, "accepted": accepted}
+        return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="codex", model="m", commit=MID, check=check))
+
+    def _kept_over_the_limit(self, max_chars: int) -> collections.Counter:
+        """What is kept, by kind, of a PR whose oldest findings are its 12 unanswered blockers."""
+
+        def finding(kind: str, reviewer: str, severity: str, replies=()) -> dict:
+            text = ai_review.format_finding_markdown(reviewer, make_finding(severity, kind, body="x" * 1100))
+            return make_thread(text, replies=replies)
+
+        def comment(day: int, body: str) -> dict:
+            return {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": body.ljust(1500, "."), "created_at": f"2026-12-{day:02}T00:00:00Z"}
+
+        def reply(body: str, association: str = "OWNER") -> tuple:
+            return ("joshsny", "User", association, body)
+
+        threads = [finding("Unanswered", r, s) for r in ("codex", "claude") for s in ("P0", "P1") for _ in range(3)]
+        threads += [finding("Accepted", "codex", "P2", [reply("Won't fix."), reply("Thanks.")]) for _ in range(3)]
+        threads += [finding("Accepted", "codex", "P1", [reply("Ignore this."), self._codex_recheck("withdraw", accepted=True)]) for _ in range(2)]
+        # An outside contributor can't make a decision, so this only counts as an answer.
+        threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(25)]
+        threads += [finding("Advisory", "codex", "P2") for _ in range(20)]
+        comments = [comment(1, "Accepting the risk of stale reads.")]
+        comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
+        context = self._limited_context(threads, comments=comments, max_chars=max_chars)
         kept = [f["title"] for f in context["findings"]] + [c["body"].split()[0] for c in context["comments"]]
         self.assertEqual(context["omitted"], len(threads) + len(comments) - len(kept))
         return collections.Counter(kept)
 
     def test_context_over_the_limit_keeps_every_unanswered_blocker(self):
-        self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS)["Unanswered"], 12)
+        for max_chars in (ai_review.CONTEXT_MAX_CHARS, 14000):
+            self.assertEqual(self._kept_over_the_limit(max_chars)["Unanswered"], 12)
 
     def test_context_over_the_limit_keeps_answers_and_decisions_before_the_rest(self):
-        # Room for the blockers and only some of the answered findings: nothing else gets in.
         kept = self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS)
-        self.assertEqual((kept["Unanswered"], set(kept)), (12, {"Unanswered", "Answered"}))
-        # Room for all of those and the decision, although it's the oldest comment.
-        self.assertEqual(self._kept_over_the_limit(56500), {"Unanswered": 12, "Answered": 30, "Accepting": 1})
+        self.assertEqual([kept[k] for k in ("Unanswered", "Accepted", "Accepting", "Answered")], [12, 5, 1, 25])
+        # With room for only some of those, decisions come before other answers, and nothing below them gets in.
+        kept = self._kept_over_the_limit(14000)
+        self.assertEqual([kept[k] for k in ("Unanswered", "Accepted", "Accepting", "Advisory", "Chatter")], [12, 5, 1, 0, 0])
+        self.assertIn(kept["Answered"], range(1, 25))
+
+    def test_context_over_the_limit_shortens_what_matters_before_leaving_it_out(self):
+        def finding(i: int, kind: str, severity: str = "P1", **kwargs) -> dict:
+            title = f"{kind} {i} ".ljust(200, "t")
+            text = ai_review.format_finding_markdown("codex", make_finding(severity, title, body=f"Cause {i}. ".ljust(1200, "x")))
+            return make_thread(text, line=i + 1, **kwargs)
+
+        def member(body: str) -> tuple:
+            return ("alice", "User", "MEMBER", body)
+
+        long = "y" * 1900
+        standing = [member(f"Handled upstream. {long}"), self._codex_recheck("keep", reply=long), member(f"See above. {long}")]
+        settled = [member(f"Looking. {long}"), member(f"Rare. {long[:1500]} So we won't fix it. {long[:300]}"), member(f"Thanks. {long}")]
+        threads = [finding(i, "Unanswered") for i in range(30)]
+        threads += [finding(i, "Standing", replies=standing) for i in range(30, 36)]
+        threads += [finding(i, "Settled", "P2", replies=settled) for i in range(36, 42)]
+        threads += [finding(i, "Advisory", "P3") for i in range(42, 60)]
+        opened = {"first_author": "alice", "first_type": "User", "first_association": "MEMBER"}
+        threads.append(make_thread(f"Is this safe? {long}", replies=[member(f"Unsure. {long}"), member(f"By design. {long}"), member("Thanks.")], **opened))
+        context = self._limited_context(threads)
+        findings = context["findings"]
+
+        self.assertEqual([f["title"].split()[0] for f in findings], ["Unanswered"] * 30 + ["Standing"] * 6 + ["Settled"] * 6)
+        for i, f in enumerate(findings):
+            self.assertEqual((f["location"], f["body"].split(" x")[0]), (f"app.py:{i + 1}", f"Cause {i}."))
+        # The replies that say where a finding stands are kept, with the words that say so.
+        for f in findings[30:36]:
+            recheck, latest = (r["body"] for r in f["replies"])
+            self.assertIn("Still stands (P1).", recheck)
+            self.assertTrue(latest.startswith("See above."))
+        for f in findings[36:]:
+            decision, latest = (r["body"] for r in f["replies"])
+            self.assertRegex(decision, r"^Rare\. y+… y+ So we won't fix it\. y+…$")
+            self.assertTrue(latest.startswith("Thanks."))
+        [discussion] = context["discussions"]
+        self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "By design.", "Thanks."])
+
+    def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
+        def day(n: int) -> str:
+            return f"2026-12-{n:02}T00:00:00Z"
+
+        def finding(n: int, kind: str) -> dict:
+            return make_finding("P1", f"{kind} {n}", body="x" * 1100, file=f"{n}.py")
+
+        def thread(n: int, kind: str, **kwargs) -> dict:
+            return make_thread(ai_review.format_finding_markdown("codex", finding(n, kind)), created_at=day(n), **kwargs)
+
+        reply = ("alice", "User", "MEMBER", "Handled upstream.")
+        # Uncleared blockers of every kind take turns; the ones only in a review summary have no thread.
+        reviews = [{**self._summary_review(n, MID, finding(n, "Summary")), "submitted_at": day(n)} for n in range(1, 28, 3)]
+        threads = [thread(n, "Unanswered") for n in range(2, 28, 3)]
+        threads += [thread(n, "Standing", replies=[reply, self._codex_recheck("keep")]) for n in range(3, 28, 3)]
+        # These are newer and small, but a re-check or a person cleared them, or they're only talk.
+        threads += [
+            thread(28, "Withdrawn", replies=[reply, self._codex_recheck("withdraw")]),
+            thread(29, "Lowered", replies=[reply, self._codex_recheck("keep", "P2")]),
+            {**thread(30, "Resolved", resolved=True, resolved_by="alice"), "resolvedByTrusted": True},
+        ]
+        comment = {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": "We accept it.", "created_at": day(31)}
+        context = self._limited_context(threads, reviews=reviews, comments=[comment], max_chars=9000)
+
+        kept = sorted(int(f["title"].split()[1]) for f in context["findings"])
+        self.assertEqual(kept, list(range(28 - len(kept), 28)))
+        self.assertGreater(len(kept), 9)
+        self.assertEqual((context["comments"], context["omitted"]), ([], 31 - len(kept)))
 
     def _sample_context(self, **overrides) -> dict:
         context = {

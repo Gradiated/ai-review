@@ -111,6 +111,7 @@ CONTEXT_HUMAN_MAX_CHARS = 2000  # Each human comment or reply.
 CONTEXT_DESCRIPTION_MAX_CHARS = 4000
 CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
+CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
 # Posts that read like a decision about an issue are kept ahead of other posts when the context is trimmed.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing)?|risks?|won'?t fix|wontfix|not (?:going to|gonna) fix|intentional(?:ly)?|"
@@ -770,6 +771,38 @@ def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] |
     return parsed
 
 
+def _is_decision(post: dict[str, str]) -> bool:
+    """Whether a post reads like a decision by someone who can make one."""
+    return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]))
+
+
+def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
+    """A post cut to `cut` characters. A decision further on than that is kept along with the start."""
+    text = post["body"]
+    decisions = list(DECISION_RE.finditer(text)) if _is_decision(post) else []
+    if len(text) > cut and decisions and decisions[-1].end() >= cut:
+        start = decisions[-1].start() - cut // 4
+        text = f"{_truncate(text, cut // 2)} {_truncate(text[start:], cut // 2 - 1)}"
+    return {**post, "body": _truncate(text, cut)}
+
+
+def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
+    """An item with its texts cut to `cut` characters and, in a thread, only the posts that say where it stands."""
+    if "role" in item:
+        return _cut_post(item, cut)
+    key = "replies" if "replies" in item else "comments"
+    posts = item[key]
+    decisions = [i for i, post in enumerate(posts) if _is_decision(post)]
+    rechecks = [i for i, post in enumerate(posts) if post["role"] == "AI reviewer"]
+    keep = {*decisions[-1:], *rechecks[-1:], *range(len(posts))[-1:]}
+    if key == "comments":
+        keep.add(0)  # What the thread is about.
+    short = {**item, key: [_cut_post(posts[i], cut) for i in sorted(keep)]}
+    if "body" in item:
+        short["body"] = _truncate(item["body"], cut)
+    return short
+
+
 def build_review_context(
     *,
     app_login: str,
@@ -787,20 +820,28 @@ def build_review_context(
     That is: the PR description; earlier AI findings with their thread state and replies;
     review threads people started themselves; and PR-level comments and review bodies.
     Human posts are kept only from the PR author and repository owners/members/collaborators.
-    The result is size-capped so it can be passed between jobs. Under pressure the
-    description comes first, then unanswered blocking (P0/P1) findings, since a reviewer can't
-    re-check one it isn't shown, then answered findings and posts that read like decisions
-    (accepted risk, won't fix, follow-up...), then everything else, newest first.
+    The result is size-capped so it can be passed between jobs. The description comes first,
+    then uncleared P0/P1 findings, answered or not, since a reviewer can't re-check one it isn't
+    shown, then decisions (accepted risk, won't fix, follow-up...), then other answered findings,
+    then everything else, newest first. All but the last group are shortened (see CONTEXT_CUTS)
+    before any of them is left out.
     """
     app_slug = _bare_login(app_login)
-    findings: list[dict[str, Any]] = []
-    discussions: list[dict[str, Any]] = []
+    # Everything there is to show, as (tier, date, position, kind, item). Lower tiers matter more.
+    candidates: list[tuple[int, str, int, str, dict[str, Any]]] = []
+
+    def add(kind: str, tier: int, date: str, item: dict[str, Any]) -> None:
+        candidates.append((tier, date, len(candidates), kind, item))
+
+    def post_tier(posts: list[dict[str, str]]) -> int:
+        return 2 if DECISION_RE.search(" ".join(post["body"] for post in posts)) else 4
 
     for thread in threads:
         nodes = (thread.get("comments") or {}).get("nodes") or []
         if not nodes:
             continue
         first = nodes[0]
+        raised_at = first.get("createdAt") or ""
         author = first.get("author") or {}
         state = {
             "location": _thread_location(thread),
@@ -813,9 +854,20 @@ def build_review_context(
         parsed = _parse_thread_finding(thread, first.get("body") or "") if is_app else None
         if parsed:
             state["location"] = parsed["location"]
-            replies, _, _ = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
+            replies, recheck, _ = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
             commit = ((first.get("originalCommit") or {}).get("oid")) or ""
-            findings.append(
+            # As in evaluate_pr_state.
+            cleared = recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
+            if parsed["severity"] in BLOCKING_SEVERITIES and not cleared and not state["resolved_trusted"]:
+                tier = 1
+            elif (recheck and recheck.get("accepted")) or any(_is_decision(reply) for reply in replies):
+                tier = 2
+            else:
+                tier = 3 if replies or state["thread"] == "resolved" else 5
+            add(
+                "finding",
+                tier,
+                raised_at,
                 {
                     "reviewer": parsed["reviewer"],
                     "severity": parsed["severity"],
@@ -824,17 +876,17 @@ def build_review_context(
                     **state,
                     "body": _truncate(parsed["body"]),
                     "replies": replies[-CONTEXT_MAX_THREAD_POSTS:],
-                }
+                },
             )
             continue
         if is_app:
             continue  # Not a finding (e.g. legacy or gate text); nothing human to keep.
         posts = [post for post in (_graphql_post(c, pr_author, repo_private) for c in nodes) if post]
         if posts:
-            discussions.append({**state, "comments": posts[-CONTEXT_MAX_THREAD_POSTS:]})
+            add("discussion", post_tier(posts), raised_at, {**state, "comments": posts[-CONTEXT_MAX_THREAD_POSTS:]})
 
     # Findings without a thread only appear in review summaries; keep the latest copy of each.
-    summary_findings: dict[tuple[str, ...], dict[str, Any]] = {}
+    summary_findings: dict[tuple[str, ...], tuple[str, dict[str, Any]]] = {}
     for rev in reviews_raw:
         if (rev.get("user") or {}).get("login") != app_login:
             continue
@@ -845,7 +897,7 @@ def build_review_context(
         for parsed in parse_review_body_findings(body):
             key = (parsed["reviewer"], parsed["severity"], parsed["title"], parsed["location"])
             summary_findings.pop(key, None)
-            summary_findings[key] = {
+            summary_findings[key] = rev.get("submitted_at") or "", {
                 "reviewer": parsed["reviewer"],
                 "severity": parsed["severity"],
                 "title": _truncate(parsed["title"], CONTEXT_TITLE_MAX_CHARS),
@@ -857,7 +909,8 @@ def build_review_context(
                 "body": _truncate(parsed["body"]),
                 "replies": [],
             }
-    findings.extend(summary_findings.values())
+    for raised_at, finding in summary_findings.values():
+        add("finding", 1 if finding["severity"] in BLOCKING_SEVERITIES else 5, raised_at, finding)
 
     dated_comments: list[tuple[str, dict[str, str]]] = []
     for c in issue_comments_raw:
@@ -885,7 +938,8 @@ def build_review_context(
         if post:
             dated_comments.append((rev.get("submitted_at") or "", post))
     dated_comments.sort(key=lambda item: item[0])
-    comments = [post for _, post in dated_comments]
+    for posted_at, post in dated_comments:
+        add("comment", post_tier([post]), posted_at, post)
 
     description = None
     description_text = re.sub(r"<!--.*?-->", "", pr_description or "", flags=re.DOTALL)  # Template hints.
@@ -894,39 +948,31 @@ def build_review_context(
         if role:
             description = {"author": pr_author, "role": role, "body": _truncate(description_text, CONTEXT_DESCRIPTION_MAX_CHARS)}
 
-    if not findings and not discussions and not comments and not description:
+    if not candidates and not description:
         return None
 
     def size(obj: Any) -> int:
         return len(json.dumps(obj, separators=(",", ":")))
 
-    def text_of(kind: str, item: dict[str, Any]) -> str:
-        if kind == "finding":
-            return " ".join(r["body"] for r in item["replies"])
-        if kind == "discussion":
-            return " ".join(c["body"] for c in item["comments"])
-        return item["body"]
-
-    candidates: list[tuple[tuple[int, int], str, int, dict[str, Any]]] = []
-    for kind, items in (("finding", findings), ("discussion", discussions), ("comment", comments)):
-        for seq, item in enumerate(items):
-            decision = bool(DECISION_RE.search(text_of(kind, item)))
-            if kind == "finding":
-                responded = bool(item["replies"]) or item["thread"] == "resolved"
-                tier = 2 if responded else (1 if item["severity"] in BLOCKING_SEVERITIES else 4)
-            else:
-                tier = 2 if decision else 3
-            candidates.append(((tier, -seq), kind, seq, item))
-    candidates.sort(key=lambda c: c[0])
-
     empty = {"v": CONTEXT_VERSION, "description": description, "findings": [], "discussions": [], "comments": [], "omitted": 0}
     budget = max_chars - 16 - size(empty)  # Small margin for the final `omitted` digits.
+    candidates.sort(key=lambda c: (-c[0], c[1], c[2]), reverse=True)
+    important = [item for tier, *_, item in candidates if tier <= 3]
+    shown = important
+    for cut in CONTEXT_CUTS:
+        if sum(size(item) + 1 for item in shown) <= budget:
+            break
+        shown = [_shorten_context_item(item, cut) for item in important]
+    shown += [item for tier, *_, item in candidates if tier > 3]
+
     kept: dict[str, list[tuple[int, dict[str, Any]]]] = {"finding": [], "discussion": [], "comment": []}
-    for _, kind, seq, item in candidates:
+    for (tier, _, position, kind, _), item in zip(candidates, shown):
         cost = size(item) + 1
         if cost <= budget:
-            kept[kind].append((seq, item))
+            kept[kind].append((position, item))
             budget -= cost
+        elif tier == 1:
+            break  # Only the oldest are left out, and nothing that matters less takes their place.
 
     def ordered(kind: str) -> list[dict[str, Any]]:
         return [item for _, item in sorted(kept[kind], key=lambda pair: pair[0])]

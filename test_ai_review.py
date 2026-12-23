@@ -2244,12 +2244,25 @@ class AcceptanceTests(GhHarness, unittest.TestCase):
         self.assertIn("Still stands (P1).", answer)
         self.assertIn(ai_review.HOW_TO_ACCEPT, answer)
         self.assertEqual(state, "failure")
+        refused = "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
+        self.assertEqual(answer.split("\n\n")[1:-1], [refused, self.NEEDS_MAINTAINER, ai_review.HOW_TO_ACCEPT])
+        # Naming a member whose reply was already answered is refused too, but not as if they couldn't accept.
+        answer, state = self._recheck("P1", [refusal, kept, outsider], self._model(quote="accepting this risk", by="alice"), **fork)
+        repeat = "An earlier re-check already answered alice's reply, so accepting this finding takes a new one."
+        self.assertEqual(answer.split("\n\n")[1:-1], [repeat, self.NEEDS_MAINTAINER, ai_review.HOW_TO_ACCEPT])
+        self.assertEqual(state, "failure")
+        # A finding that doesn't block needs no maintainer.
+        advisory = self._pending("P2", [outsider])
+        self.assertEqual(ai_review.settle_thread_check(model, advisory)["reply"], refused)
         # In a private repository everyone who can comment can accept.
         self.assertEqual(self._recheck("P1", [outsider], model, **fork, private=True)[1], "success")
 
     FORK = {"author": "someone", "author_association": "CONTRIBUTOR", "head_repo": "someone/gradiated", "roles": {"someone": "read"}}
     EXPLAINS = ("someone", "User", "CONTRIBUTOR", "load() exits first, so cfg is never None.")
-    NEEDS_MAINTAINER = "This needs a maintainer: they can comment `@gradiated-review` for a new review, or accept the finding."
+    NEEDS_MAINTAINER = (
+        "This needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, "
+        "which clears the finding if it's clean, or accept the finding."
+    )
 
     def _clearing_answers(self, severity) -> list[dict]:
         """Model answers that would clear a finding: every label but an acceptance, withdrawn or lowered to P2."""

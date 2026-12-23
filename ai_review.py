@@ -125,7 +125,11 @@ THREAD_VERDICTS = ("withdraw", "keep")
 # What the replies amount to. The model picks one; only a confirmed "acceptance" settles a finding.
 THREAD_RESPONSES = ("acceptance", "claimed_fix", "dispute", "unclear")
 HOW_TO_ACCEPT = 'To accept this as it is, reply "accepting this risk".'
-NEEDS_MAINTAINER = "This needs a maintainer: they can comment `@gradiated-review` for a new review, or accept the finding."
+# It may follow a clean review from the same run, so it has to be true either way.
+NEEDS_MAINTAINER = (
+    "This needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, "
+    "which clears the finding if it's clean, or accept the finding."
+)
 THREAD_CHECKS_MAX_PER_REVIEWER = 4
 THREAD_CHECKS_MAX_CHARS = 40000  # Per reviewer; passed between jobs via an env var.
 # Only Codex uses the CLI output schema. Claude receives its own scale in the prompt.
@@ -1489,7 +1493,7 @@ def leave_standing(item: dict[str, Any], reply: str) -> dict[str, Any]:
 
 
 def _still_blocks(item: dict[str, Any]) -> bool:
-    """Whether the finding holds up the gate as its latest re-check, if any, left it."""
+    """Whether the finding blocks where its latest re-check, if any, left it. Later reviews aren't considered."""
     standing = leave_standing(item, "")
     return standing["verdict"] == "keep" and standing["severity"] in BLOCKING_SEVERITIES
 
@@ -1529,7 +1533,10 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
         return {"verdict": "withdraw", "severity": item["severity"], "reply": reply, "accepted": True}
     if not item.get("decider_waiting"):
         # Only an outside contributor has written since the last re-check.
-        reply = "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
+        if accepted:
+            reply = f"An earlier re-check already answered {accepted[-1]['author']}'s reply, so accepting this finding takes a new one."
+        else:
+            reply = "Only an owner, member or collaborator can accept this finding, so that reply doesn't change it."
         return leave_standing(item, f"{reply}\n\n{NEEDS_MAINTAINER}" if held else reply)
     if any(role != "AI reviewer" and not _can_decide(role) for role in roles):
         # It may be the outside contributor's reply. Answering that would mark the other one as answered, unread.

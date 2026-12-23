@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import http.server
 import itertools
 import json
@@ -1237,6 +1238,7 @@ def make_thread(
     first_type: str = "Bot",
     first_association: str = "NONE",
     first_id: int = 1000,
+    created_at: str = "2026-11-01T00:00:00Z",
 ) -> dict:
     """A GraphQL reviewThreads node; replies are (login, __typename, authorAssociation, body).
 
@@ -1248,7 +1250,7 @@ def make_thread(
             "author": {"login": first_author, "__typename": first_type},
             "authorAssociation": first_association,
             "body": first_body,
-            "createdAt": "2026-11-01T00:00:00Z",
+            "createdAt": created_at,
             "originalCommit": {"oid": MID},
         }
     ]
@@ -1259,7 +1261,7 @@ def make_thread(
                 "author": {"login": login, "__typename": user_type},
                 "authorAssociation": association,
                 "body": body,
-                "createdAt": "2026-11-01T00:00:00Z",
+                "createdAt": created_at,
                 "originalCommit": {"oid": MID},
             }
         )
@@ -1455,6 +1457,181 @@ class ReviewContextTests(unittest.TestCase):
         )
         self.assertEqual(context["omitted"], 13)
 
+    def _limited_context(self, threads, *, reviews=(), comments=(), max_chars=ai_review.CONTEXT_MAX_CHARS) -> dict:
+        context = ai_review.build_review_context(
+            app_login=APP_BOT,
+            pr_author="joshsny",
+            pr_description="Adds retries.",
+            threads=threads,
+            reviews_raw=list(reviews),
+            issue_comments_raw=list(comments),
+            max_chars=max_chars,
+        )
+        self.assertLessEqual(len(json.dumps(context, separators=(",", ":"))), max_chars)
+        self.assertGreater(context["omitted"], 0)
+        self.assertEqual(context["description"]["body"], "Adds retries.")
+        return context
+
+    @staticmethod
+    def _codex_recheck(verdict: str, severity: str = "P1", reply: str = "Checked.", accepted: bool = False) -> tuple:
+        check = {"original_severity": "P1", "verdict": verdict, "severity": severity, "reply": reply, "seen": 10**6, "accepted": accepted}
+        return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="codex", model="m", commit=MID, check=check))
+
+    def _kept_over_the_limit(self, max_chars: int) -> collections.Counter:
+        """What is kept, by kind, of a PR whose oldest findings are its 12 unanswered blockers."""
+
+        def finding(kind: str, reviewer: str, severity: str, replies=()) -> dict:
+            text = ai_review.format_finding_markdown(reviewer, make_finding(severity, kind, body="x" * 1100))
+            return make_thread(text, replies=replies)
+
+        def comment(day: int, body: str) -> dict:
+            return {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": body.ljust(1500, "."), "created_at": f"2026-12-{day:02}T00:00:00Z"}
+
+        def reply(body: str, association: str = "OWNER") -> tuple:
+            return ("joshsny", "User", association, body)
+
+        threads = [finding("Unanswered", r, s) for r in ("codex", "claude") for s in ("P0", "P1") for _ in range(3)]
+        threads += [finding("Accepted", "codex", "P2", [reply("Won't fix."), reply("Thanks. " + "x" * 400)]) for _ in range(3)]
+        threads += [finding("Accepted", "codex", "P1", [reply("Not worth it."), self._codex_recheck("withdraw", accepted=True)]) for _ in range(2)]
+        # An outside contributor can't make a decision, so this only counts as an answer.
+        threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(25)]
+        threads += [finding("Advisory", "codex", "P2") for _ in range(20)]
+        comments = [comment(1, "Accepting the risk of stale reads.")]
+        comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
+        # Small enough for any leftover space. An outside contributor can't make a decision here either.
+        comments.append({**comment(22, ""), "body": "Chatter."})
+        comments.append({**comment(23, ""), "user": {"login": "joshsny", "type": "User"}, "author_association": "NONE", "body": "Chatter: won't fix."})
+        context = self._limited_context(threads, comments=comments, max_chars=max_chars)
+        kept = [f["title"] for f in context["findings"]] + [c["body"].split()[0] for c in context["comments"]]
+        self.assertEqual(context["omitted"], len(threads) + len(comments) - len(kept))
+        return collections.Counter(kept)
+
+    def test_context_over_the_limit_keeps_every_unanswered_blocker(self):
+        for max_chars in (ai_review.CONTEXT_MAX_CHARS, 14000):
+            self.assertEqual(self._kept_over_the_limit(max_chars)["Unanswered"], 12)
+
+    def test_context_over_the_limit_keeps_answers_and_decisions_before_the_rest(self):
+        # These don't fit in full, so they're shortened and nothing else is shown.
+        matters = {"Unanswered": 12, "Accepted": 5, "Accepting": 1, "Answered": 25}
+        self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS), matters)
+        # With room for only some of those, decisions come before other answers, whatever would fit.
+        for max_chars in range(5000, 16000, 250):
+            kept = self._kept_over_the_limit(max_chars)
+            decisions = kept["Accepted"] + kept["Accepting"]
+            self.assertEqual(sum(kept.values()), kept["Unanswered"] + decisions + kept["Answered"])
+            self.assertTrue(kept["Unanswered"] == 12 or not decisions, kept)
+            self.assertTrue(decisions == 6 or not kept["Answered"], kept)
+
+    def test_context_over_the_limit_shortens_what_matters_before_leaving_it_out(self):
+        def finding(i: int, kind: str, severity: str = "P1", **kwargs) -> dict:
+            title = f"{kind} {i} ".ljust(200, "t")
+            text = ai_review.format_finding_markdown("codex", make_finding(severity, title, body=f"Cause {i}. ".ljust(1200, "x")))
+            return make_thread(text, line=i + 1, **kwargs)
+
+        def member(body: str) -> tuple:
+            return ("alice", "User", "MEMBER", body)
+
+        long = "y" * 1900
+        standing = [member(f"Handled upstream. {long}"), self._codex_recheck("keep", reply=long), member(f"See above. {long}")]
+
+        def settled(decision: str) -> list[tuple]:
+            return [member(f"Rare. {long[:900]} So {decision}. {long[:500]} It's a low risk. {long[:300]}"), member(f"Thanks. {long}")]
+
+        decisions = ["we won't fix it", "we won’t fix it", "we will not fix it", "it's not worth fixing", "ignore this", "leaving as is"]
+        threads = [finding(i, "Unanswered") for i in range(30)]
+        threads += [finding(i, "Standing", replies=standing) for i in range(30, 36)]
+        threads += [finding(i, "Settled", "P2", replies=settled(decision)) for i, decision in enumerate(decisions, 36)]
+        threads += [finding(i, "Advisory", "P3") for i in range(42, 60)]
+        opened = {"first_author": "alice", "first_type": "User", "first_association": "MEMBER"}
+        threads.append(make_thread(f"Is this safe? {long}", replies=[member(f"Unsure. {long}"), member(f"By design. {long}"), member("Thanks.")], **opened))
+        context = self._limited_context(threads)
+        findings = context["findings"]
+
+        self.assertEqual([f["title"].split()[0] for f in findings], ["Unanswered"] * 30 + ["Standing"] * 6 + ["Settled"] * 6)
+        for i, f in enumerate(findings):
+            self.assertEqual((f["location"], f["body"].split(" x")[0]), (f"app.py:{i + 1}", f"Cause {i}."))
+        # Every reply is kept, with the words that say where the finding stands.
+        for f in findings[30:36]:
+            explanation, recheck, latest = (r["body"] for r in f["replies"])
+            self.assertTrue(explanation.startswith("Handled upstream."))
+            self.assertIn("Still stands (P1).", recheck)
+            self.assertTrue(latest.startswith("See above."))
+        for f, words in zip(findings[36:], decisions):
+            decision, latest = (r["body"] for r in f["replies"])
+            self.assertRegex(decision, rf"^Rare\. y+\n…\ny+ So {words}\. y+\n…\ny+ It's a low risk\. y+…$")
+            self.assertTrue(latest.startswith("Thanks."))
+        [discussion] = context["discussions"]
+        self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "Unsure.", "By design.", "Thanks."])
+
+    def test_context_shortens_replies_only_as_far_as_needed(self):
+        text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
+        threads = [make_thread(text, replies=[("alice", "User", "MEMBER", "y" * 2000)]) for _ in range(5)]
+        threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
+        for max_chars, longest in ((10000, 2000), (8000, 1600), (6000, 1200)):
+            context = self._limited_context(threads, max_chars=max_chars)
+            self.assertEqual([f["title"] for f in context["findings"]], ["Race"] * 5)
+            # One step less shortening, 20 characters off each reply, wouldn't have fitted.
+            self.assertGreater(len(json.dumps(context, separators=(",", ":"))), max_chars - 5 * 20 - 5)
+            self.assertLess(len(context["findings"][0]["replies"][0]["body"]), longest)
+
+    def test_shortened_replies_keep_only_their_authors_own_decisions(self):
+        long = "y" * 1500
+        replies = {
+            "their own": ("MEMBER", f"Rare. {long} So we won't fix it."),
+            "an outsider's": ("NONE", f"Rare. {long} So please accept the risk."),
+            "quoted": ("MEMBER", f"I read this:\n\n> Rare. {long} So we can accept the risk.\n\nNo, please fix it."),
+            "after a quote": ("MEMBER", f"> Rare. {long} Is it worth it?\n\nWe won't fix it."),
+        }
+        text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
+        threads = [make_thread(text, replies=[("joshsny", "User", role, body)]) for role, body in replies.values()]
+        threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
+        context = self._limited_context(threads, max_chars=4000)
+        shown = dict(zip(replies, (f["replies"][0]["body"] for f in context["findings"])))
+        self.assertRegex(shown["their own"], r"^Rare\. y+\n…\ny+ So we won't fix it\.$")
+        self.assertRegex(shown["an outsider's"], r"^Rare\. y+…$")
+        self.assertRegex(shown["quoted"], r"^I read this:\n\n> Rare\. y+…$")
+        # Their words don't run on from the quote, and none of the quote is shown as theirs.
+        self.assertRegex(shown["after a quote"], r"^> Rare\. y+\n…\nWe won't fix it\.$")
+
+    def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
+        def day(n: int) -> str:
+            return f"2026-12-{n:02}T00:00:00Z"
+
+        def finding(n: int, kind: str) -> dict:
+            return make_finding("P1", f"{kind} {n}", body="x" * 1100, file=f"{n}.py")
+
+        def thread(n: int, kind: str, **kwargs) -> dict:
+            return make_thread(ai_review.format_finding_markdown("codex", finding(n, kind)), created_at=day(n), **kwargs)
+
+        reply = ("alice", "User", "MEMBER", "Handled upstream.")
+        # Uncleared blockers of every kind take turns; the ones only in a review summary have no thread.
+        reviews = [{**self._summary_review(n, MID, finding(n, "Summary")), "submitted_at": day(n)} for n in range(1, 28, 3)]
+        # An outside contributor resolving a thread doesn't clear the finding.
+        threads = [thread(n, "Unanswered", resolved=n % 2 == 0, resolved_by="stranger") for n in range(2, 28, 3)]
+        threads += [thread(n, "Standing", replies=[reply, self._codex_recheck("keep")]) for n in range(3, 28, 3)]
+        # These are newer, but a re-check or a person has cleared them, or they aren't findings.
+        threads += [
+            thread(28, "Withdrawn", replies=[reply, self._codex_recheck("withdraw")]),
+            thread(29, "Lowered", replies=[reply, self._codex_recheck("keep", "P2")]),
+            {**thread(30, "Resolved", resolved=True, resolved_by="alice"), "resolvedByTrusted": True},
+        ]
+        comment = {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": "We accept it.", "created_at": day(31)}
+        context = self._limited_context(threads, reviews=reviews, comments=[comment], max_chars=9000)
+
+        kept = sorted(int(f["title"].split()[1]) for f in context["findings"])
+        self.assertEqual(kept, list(range(28 - len(kept), 28)))
+        self.assertGreater(len(kept), 9)
+        self.assertEqual((context["comments"], context["omitted"]), ([], 31 - len(kept)))
+
+        # So do the oldest decisions and the oldest other answers, even one small enough to fit.
+        for words in ("Won't fix.", "Handled upstream."):
+            replies = {n: [("alice", "User", "MEMBER", words + " x" * (n % 2 * 100))] for n in range(27, 0, -1)}
+            settled = [thread(n, "Settled", replies=[*reply, self._codex_recheck("withdraw")]) for n, reply in replies.items()]
+            for max_chars in range(8000, 10000, 200):
+                context = self._limited_context(settled, max_chars=max_chars)
+                kept = sorted(int(f["title"].split()[1]) for f in context["findings"])
+                self.assertEqual(kept, list(range(28 - len(kept), 28)))
+
     def _sample_context(self, **overrides) -> dict:
         context = {
             "v": ai_review.CONTEXT_VERSION,
@@ -1520,7 +1697,7 @@ class ReviewContextTests(unittest.TestCase):
         self.assertIn('<reply author="joshsny" role="PR author, member">', claude_text)
         self.assertIn("## Review threads started by people\n\n### `log.py:9`; thread resolved by alice", claude_text)
         self.assertIn('<comment author="alice" role="owner">\nAccepted risk, tracked in SEC-12.\n</comment>', claude_text)
-        self.assertIn("(2 older finding(s), thread(s) or comment(s) omitted for length.)", claude_text)
+        self.assertIn("(2 finding(s), thread(s) or comment(s) omitted for length.)", claude_text)
         # PR text cannot close or reopen the context block, or forge reply/comment/finding tags.
         self.assertEqual(claude_text.splitlines().count("<prior_review_context>"), 1)
         self.assertEqual(claude_text.count("</prior_review_context>"), 1)

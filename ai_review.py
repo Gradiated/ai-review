@@ -125,8 +125,10 @@ THREAD_VERDICTS = ("withdraw", "keep")
 # What the replies amount to. The model picks one; only a confirmed "acceptance" settles a finding.
 THREAD_RESPONSES = ("acceptance", "claimed_fix", "dispute", "unclear")
 HOW_TO_ACCEPT = 'To accept this as it is, reply "accepting this risk".'
+# Accepting takes the comment too: a reply on a fork PR doesn't start a re-check.
 NEEDS_MAINTAINER = (
-    "needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, or accept the finding."
+    "needs a maintainer: they can comment `@gradiated-review` on the pull request for a new review, "
+    "or accept the finding and then comment that."
 )
 THREAD_CHECKS_MAX_PER_REVIEWER = 4
 THREAD_CHECKS_MAX_CHARS = 40000  # Per reviewer; passed between jobs via an env var.
@@ -1540,7 +1542,8 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
 
     A blocking finding is held where it stands, whatever the model answered, until someone who can
     decide replies or resolves the thread. A reply an earlier re-check answered doesn't count. The
-    outcome's `held` says what clearing it takes. Raises what _read_thread_check raises.
+    outcome's `held` then says what clearing it takes, and `unheld` is the outcome without the hold.
+    Raises what _read_thread_check raises.
     """
     check = _read_thread_check(data, item)
     if not _still_blocks(item) or item.get("decider_waiting") or item.get("resolved_trusted"):
@@ -1555,7 +1558,7 @@ def settle_thread_check(data: Any, item: dict[str, Any]) -> dict[str, Any]:
         held = f"I would lower this finding to {check['severity']}, but that {NEEDS_MAINTAINER}"
     else:
         held = f"Clearing this finding {NEEDS_MAINTAINER}"
-    return {**standing, "held": held}
+    return {**standing, "held": held, "unheld": check}
 
 
 def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[str, Any]) -> str:
@@ -1563,7 +1566,7 @@ def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[s
     original = check["original_severity"]
     accepted = bool(check.get("accepted"))
     if check.get("cleared"):
-        outcome = "This no longer blocks merging: a clean review or a maintainer has cleared it."
+        outcome = "This no longer blocks merging: a later clean review cleared it."
     elif check["verdict"] == "withdraw":
         outcome = "Accepted." if accepted else "Withdrawn."
     elif check["severity"] == original:
@@ -2611,14 +2614,11 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
         resolved_by_person = trusted_resolved_comment_ids(repo=repo, token=token, pr_data=pr_data, threads=threads)
     except (RuntimeError, ValueError) as exc:
         print(f"Could not read the review threads, so every re-check is answered with a reply: {exc}", file=sys.stderr)
-    checks = data.get("checks") or []
-    # This run's own review is posted before this, so it may have cleared what a re-check held.
-    passes = any(check.get("held") for check in checks) and reviewer_passes(
-        repo=repo, pr=pr, token=token, app_slug=os.environ.get("APP_SLUG", ""), head_sha=head, reviewer=reviewer, resolved=resolved_by_person
-    )
     failures = 0
     posted = 0
-    for check in checks:
+    passes: bool | None = None
+    # Held findings go last: this run's own review, posted before this, or its other answers may have cleared them.
+    for check in sorted(data.get("checks") or [], key=lambda c: bool(c.get("held"))):
         finding_id = check.get("finding_id")
         if not isinstance(finding_id, int) or check.get("error") or check.get("verdict") not in THREAD_VERDICTS:
             continue  # Left unanswered, so the next run picks the thread up again.
@@ -2627,6 +2627,8 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
             failures += 1
             print(f"Re-check of finding {finding_id} has no valid `seen` comment id; not answering.", file=sys.stderr)
             continue
+        if check.get("held") and finding_id in resolved_by_person:
+            check = {**check, **check["unheld"], "held": ""}  # Someone who can decide resolved it during this run.
         # An overlapping run (e.g. an `@gradiated-review` one) answered these replies on this
         # commit, or newer ones on any commit, so this answer adds nothing or is already stale.
         if any(_already_settled(check, commit, s, c) for c, s in answered.get(finding_id, [])):
@@ -2643,9 +2645,14 @@ def cmd_post_thread_replies(args: argparse.Namespace) -> int:
                 failures += 1
                 print(f"Could not record the re-check of finding {finding_id}: {exc}", file=sys.stderr)
             continue
-        if check.get("held") and (passes or finding_id in resolved_by_person):
+        if check.get("held"):
+            if passes is None:
+                passes = reviewer_passes(
+                    repo=repo, pr=pr, token=token, app_slug=os.environ.get("APP_SLUG", ""), head_sha=head,
+                    reviewer=reviewer, resolved=resolved_by_person,
+                )
             # Only the text changes. The marker keeps the finding, so it blocks again if that review's commit is dropped.
-            check = {**check, "cleared": True}
+            check = {**check, "cleared": passes}
         body = format_thread_reply(reviewer=reviewer, model=str(data.get("model") or ""), commit=commit, check=check)
         try:
             gh_api(

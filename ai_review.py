@@ -910,6 +910,7 @@ def build_review_context(
     advisory findings, fill the space that's left.
     """
     app_slug = _bare_login(app_login)
+    author_decides = _can_decide(_context_role(pr_author, pr_author_type, pr_author_association, pr_author, repo_private) or "")
     # Everything there is to show, as (tier, date, position, kind, item). Lower tiers matter more.
     candidates: list[tuple[int, str, int, str, dict[str, Any]]] = []
 
@@ -952,7 +953,8 @@ def build_review_context(
             else:
                 tier = 3 if replies or state["thread"] == "resolved" else 5
             # Nobody has replied since it was raised or last re-checked. As in pending_thread_checks.
-            unanswered = blocks and state["thread"] == "open" and latest_human <= (_settled_through(recheck) if recheck else 0)
+            waits = state["thread"] == "open" and latest_human <= (_settled_through(recheck) if recheck else 0)
+            unanswered = blocks and waits and author_decides
             add(
                 "finding",
                 tier,
@@ -1217,7 +1219,7 @@ def unanswered_blockers(context: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
     By render_discussion's id. A review that finds one of these again can count its thread instead of opening another, which
     makes the thread block again if a clean review came after it. One with a reply that no re-check has answered yet isn't
-    here: a repeat posts and blocks whatever becomes of that reply.
+    here: a repeat posts and blocks whatever becomes of that reply. There are none unless the PR's author can decide.
     """
     findings = enumerate(context.get("findings") or [], 1)
     return {f"T{i}": f for i, f in findings if f.get("unanswered") and finding_comment_id(f)}

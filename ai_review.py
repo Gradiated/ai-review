@@ -107,7 +107,8 @@ CONTEXT_TAG_RE = re.compile(r"<(/?)(prior_review_context|finding_thread|new_find
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 WRITE_ROLES = ("admin", "maintain", "write")  # Repository roles that can request reviews and make decisions.
 CONTEXT_VERSION = 2
-CONTEXT_MAX_CHARS = 48000  # See _context_size. Passed between jobs via an env var (Linux caps one at 128 KiB).
+CONTEXT_MAX_CHARS = 96000  # See _context_size.
+CONTEXT_MAX_JSON_CHARS = 128000  # See _json_size. Passed between jobs via an env var: over 128 KiB, its step can't start.
 CONTEXT_FIELD_MAX_CHARS = 1200  # AI finding bodies.
 CONTEXT_HUMAN_MAX_CHARS = 2000  # Each human comment or reply.
 CONTEXT_DESCRIPTION_MAX_CHARS = 4000
@@ -835,10 +836,15 @@ def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] |
 def _context_size(obj: Any) -> int:
     """An item's length in the review context, without the marks that only the check of Claude's findings uses.
 
-    So they don't cost Codex any of the discussion. The largest, an anchor, is shorter than the rest of the shortest
-    post, so they can't double the context.
+    So they don't cost Codex any of the discussion, unless the context reaches CONTEXT_MAX_JSON_CHARS with them, which
+    takes hundreds of very short posts.
     """
     return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|incomplete)":true)', "", json.dumps(obj, separators=(",", ":"))))
+
+
+def _json_size(obj: Any) -> int:
+    """An item's length as it's passed between jobs, marks included. JSON is ASCII here, so this is also its bytes."""
+    return len(json.dumps(obj, separators=(",", ":")))
 
 
 def _is_decision(post: dict[str, str]) -> bool:
@@ -1045,22 +1051,27 @@ def build_review_context(
         return None
 
     empty = {"v": CONTEXT_VERSION, "description": description, "findings": [], "discussions": [], "comments": [], "omitted": 0}
-    budget = max_chars - 16 - _context_size(empty)  # Small margin for the final `omitted` digits.
+    # What each limit has left, with a small margin for the final `omitted` digits.
+    limits = ((_context_size, max_chars), (_json_size, CONTEXT_MAX_JSON_CHARS))
+    room = [(size, limit - 16 - size(empty)) for size, limit in limits]
+
+    def fits(items: list[dict[str, Any]]) -> bool:
+        return all(sum(size(item) + 1 for item in items) <= left for size, left in room)
+
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]), reverse=True)
     shown = [item for *_, item in candidates]
     important = [item for tier, *_, item in candidates if tier <= 3]
-    if sum(_context_size(item) + 1 for item in important) > budget:
+    if not fits(important):
         for cut in CONTEXT_CUTS:
             shown = [_shorten_context_item(item, cut) for item in important]
-            if sum(_context_size(item) + 1 for item in shown) <= budget:
+            if fits(shown):
                 break
 
     kept: dict[str, list[tuple[int, dict[str, Any]]]] = {"finding": [], "discussion": [], "comment": []}
     for (tier, _, position, kind, _), item in zip(candidates, shown):
-        cost = _context_size(item) + 1
-        if cost <= budget:
+        if fits([item]):
             kept[kind].append((position, item))
-            budget -= cost
+            room = [(size, left - size(item) - 1) for size, left in room]
         elif tier <= 3:
             break  # Nothing older or less important takes its place.
 
@@ -2666,8 +2677,7 @@ def _run_claude_thread_check(
     cmd = [
         "claude",
         "--bare",
-        "-p",
-        prompt,
+        "-p",  # The prompt goes on stdin, since Linux caps one argument at 128 KiB.
         "--model",
         model,
         "--effort",
@@ -2686,7 +2696,9 @@ def _run_claude_thread_check(
     ]
     with tempfile.TemporaryDirectory(prefix="claude-home-") as tmp_home:
         env = _claude_env(tmp_home, gateway_url, api_key)
-        proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True, timeout=timeout_s)
+        proc = subprocess.run(
+            cmd, cwd=str(checkout), env=env, input=prompt, capture_output=True, text=True, timeout=timeout_s
+        )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-800:]
         raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")

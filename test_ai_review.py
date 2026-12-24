@@ -1504,7 +1504,7 @@ class ReviewContextTests(unittest.TestCase):
         check = {"original_severity": "P1", "verdict": verdict, "severity": severity, "reply": reply, "seen": 10**6, "accepted": accepted}
         return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="codex", model="m", commit=MID, check=check))
 
-    def _kept_over_the_limit(self, max_chars: int) -> collections.Counter:
+    def _kept_over_the_limit(self, max_chars: int, answered: int = 25) -> collections.Counter:
         """What is kept, by kind, of a PR whose oldest findings are its 12 unanswered blockers."""
 
         def finding(kind: str, reviewer: str, severity: str, replies=()) -> dict:
@@ -1521,7 +1521,7 @@ class ReviewContextTests(unittest.TestCase):
         threads += [finding("Accepted", "codex", "P2", [reply("Won't fix."), reply("Thanks. " + "x" * 400)]) for _ in range(3)]
         threads += [finding("Accepted", "codex", "P1", [reply("Not worth it."), self._codex_recheck("withdraw", accepted=True)]) for _ in range(2)]
         # An outside contributor can't make a decision, so this only counts as an answer.
-        threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(25)]
+        threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(answered)]
         threads += [finding("Advisory", "codex", "P2") for _ in range(20)]
         comments = [comment(1, "Accepting the risk of stale reads.")]
         comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
@@ -1535,12 +1535,12 @@ class ReviewContextTests(unittest.TestCase):
 
     def test_context_over_the_limit_keeps_every_unanswered_blocker(self):
         for max_chars in (ai_review.CONTEXT_MAX_CHARS, 14000):
-            self.assertEqual(self._kept_over_the_limit(max_chars)["Unanswered"], 12)
+            self.assertEqual(self._kept_over_the_limit(max_chars, answered=70)["Unanswered"], 12)
 
     def test_context_over_the_limit_keeps_answers_and_decisions_before_the_rest(self):
         # These don't fit in full, so they're shortened and nothing else is shown.
-        matters = {"Unanswered": 12, "Accepted": 5, "Accepting": 1, "Answered": 25}
-        self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS), matters)
+        matters = {"Unanswered": 12, "Accepted": 5, "Accepting": 1, "Answered": 70}
+        self.assertEqual(self._kept_over_the_limit(ai_review.CONTEXT_MAX_CHARS, answered=70), matters)
         # With room for only some of those, decisions come before other answers, whatever would fit.
         for max_chars in range(5000, 16000, 250):
             kept = self._kept_over_the_limit(max_chars)
@@ -1604,6 +1604,38 @@ class ReviewContextTests(unittest.TestCase):
             # One step less shortening, which keeps a sentence more of each reply, wouldn't have fitted.
             self.assertGreater(ai_review._context_size(context), max_chars - 5 * 22 - 20)
             self.assertLess(len(context["findings"][0]["replies"][0]["body"]), longest)
+
+    def test_discussion_just_under_the_limit_is_shown_whole(self):
+        finding = make_finding("P2", "Race", body="A cause. " * 130)
+        said = [f"Handled in step {i}. " + "It retries. " * 155 for i in range(24)]
+        threads = [make_thread(ai_review.format_finding_markdown("codex", finding), replies=[("alice", "User", "MEMBER", text)]) for text in said]
+        comments = [
+            {"id": i, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": "2026-12-01T00:00:00Z"}
+            for i, text in enumerate(said[:6])
+        ]
+        context = ai_review.build_review_context(
+            app_login=APP_BOT, pr_author="joshsny", pr_description="Adds retries.", threads=threads, reviews_raw=[], issue_comments_raw=comments
+        )
+        self.assertTrue(88000 < ai_review._context_size(context) < 92000, ai_review._context_size(context))
+        self.assertEqual(context["omitted"], 0)
+        self.assertEqual({f["body"] for f in context["findings"]}, {finding["body"].strip()})
+        self.assertEqual([r["body"] for f in context["findings"] for r in f["replies"]], [text.strip() for text in said])
+        self.assertEqual([c["body"] for c in context["comments"]], [text.strip() for text in said[:6]])
+
+    def test_context_fits_the_env_var_that_passes_it_between_jobs(self):
+        # The marks don't count towards the first limit, and with this many tiny posts they'd put it over 128 KiB.
+        for text in ("👍", "Won't fix."):  # Left out first, and kept longest.
+            comments = [
+                {"id": 5000000000 + i, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": f"2026-12-01T{i:06}"}
+                for i in range(1800)
+            ]
+            with self.subTest(text):
+                context = self._limited_context([], comments=comments)
+                passed = json.dumps(context, separators=(",", ":"))
+                self.assertGreater(len(passed), 127000)
+                proc = subprocess.run(["sh", "-c", 'printf %s "$AI_REVIEW_CONTEXT"'], env={**os.environ, "AI_REVIEW_CONTEXT": passed}, capture_output=True, text=True)
+                self.assertEqual(ai_review.load_review_context(proc.stdout), context)
+                self.assertEqual(context["comments"][-1]["anchor"], "issuecomment-5000001799")  # The newest are kept.
 
     def test_context_limit_leaves_out_the_anchors(self):
         comments = [
@@ -3198,6 +3230,13 @@ class RealClaudeCliTests(unittest.TestCase):
             self.assertIn(text, prompt)
         self.assertEqual(result, check)
 
+    def test_prompt_too_long_for_a_command_line_argument_reaches_the_model_whole(self):
+        long = "".join(f"[{i:05}] A line of the discussion.\n" for i in range(6000)) + "The end."
+        self.assertGreater(len(long), 200000)
+        result, prompt = self._call(ai_review._run_claude_thread_check, '{"verdict": "keep"}', prompt=long)
+        self.assertTrue(long in prompt, f"{len(prompt)} characters, starting {prompt[:200]!r}")  # assertIn would print it all.
+        self.assertEqual(result, {"verdict": "keep"})
+
     def test_second_call_of_a_review_has_its_findings_and_the_threads_replies_and_comments(self):
         said = {
             "the description": "Adds retries, without jitter.",
@@ -3436,7 +3475,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         asks = f"It does crash. {'Filler. ' * 60}Unrelated: should I rename this?"
         crowd = [
             make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", f"Other {i}", body="x" * 1100)), first_id=5000 + 10 * i, line=i + 50, path="b.py")
-            for i in range(80)
+            for i in range(160)
         ]
         refuses = ("alice", "User", "MEMBER", "Won't fix.")
 
@@ -3484,7 +3523,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         skips = f"Let's skip this one. {'Filler. ' * 60}"
         crowd = [
             make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", f"Other {i}", body="x" * 1100)), first_id=5000 + 10 * i, line=i + 50, path="b.py")
-            for i in range(80)
+            for i in range(160)
         ]
         recorded = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "OK.", "seen": 1001, "accepted": True}
         answers = {"findings": [self._answer(f"F{i}", quote="Let's skip this one") for i in (1, 2)]}
@@ -3606,8 +3645,8 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         holds = f"Deferring this to a follow-up. {filler}Not agreed with Sam yet, so keep this open."
         accepts = {"findings": [self._answer(f"F{i}", quote="Deferring this to a follow-up") for i in (1, 2)]}
         crowd = [
-            make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", f"Other {i}", body="x" * 1100)), first_id=2000 + 10 * i, line=i + 50, path="b.py")
-            for i in range(60)
+            make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", f"Other {i}", body="x" * 1100)), first_id=5000 + 10 * i, line=i + 50, path="b.py")
+            for i in range(160)
         ]
         # In a long discussion the model still sees all of a reply with a decision, so it can tell.
         fixture = self._fixture([("alice", "User", "MEMBER", holds)])

@@ -101,6 +101,7 @@ FINDING_HEADER_RE = re.compile(
 FINDING_DISAGREE_FOOTER = "_Dismiss this if you don't think it's worth fixing: resolve the thread._"
 NON_BLOCKING_FINDINGS_HEADING = "### Non-blocking findings"
 SETTLED_FINDINGS_HEADING = "### Already settled"
+OPEN_FINDINGS_HEADING = "### Already in an open thread"
 FINDINGS_SECTION_RE = re.compile(
     r"^### (?:Findings(?: \(outside diff hunks\))?|Non-blocking findings)[ \t]*$", re.MULTILINE
 )
@@ -643,6 +644,7 @@ def make_review_marker(
     blocking_count: int,
     finding_count: int,
     threads: list[int] | None = None,
+    repeats: list[int] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "blocking_count": blocking_count,
@@ -655,6 +657,9 @@ def make_review_marker(
     if threads:
         # File-level finding threads, which GitHub can only post outside the review itself.
         payload["threads"] = list(threads)
+    if repeats:
+        # The threads of earlier findings that this review found again. They block it too.
+        payload["repeats"] = list(repeats)
     return f"<!-- gradiated-ai-review:v1 {json.dumps(payload, separators=(',', ':'), sort_keys=True)} -->"
 
 
@@ -729,7 +734,7 @@ def parse_review_body_findings(body: str) -> list[dict[str, str]]:
     findings = []
     for i, section_match in enumerate(sections):
         end = sections[i + 1].start() if i + 1 < len(sections) else len(body)
-        section = re.split(rf"\n\n(?:Run: |{SETTLED_FINDINGS_HEADING}\n)", body[section_match.end() : end], maxsplit=1)[0]
+        section = re.split(rf"\n\n(?:Run: |(?:{OPEN_FINDINGS_HEADING}|{SETTLED_FINDINGS_HEADING})\n)", body[section_match.end() : end], maxsplit=1)[0]
         for chunk in re.split(r"\n\n---\n\n", section):
             parsed = parse_rendered_finding(chunk, with_location=True)
             if parsed:
@@ -840,7 +845,7 @@ def _context_size(obj: Any) -> int:
     So they don't cost Codex any of the discussion, unless the context reaches CONTEXT_MAX_JSON_CHARS with them, which
     takes hundreds of very short posts.
     """
-    return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|incomplete)":true)', "", json.dumps(obj, separators=(",", ":"))))
+    return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|incomplete|unanswered)":true)', "", json.dumps(obj, separators=(",", ":"))))
 
 
 def _json_size(obj: Any) -> int:
@@ -908,6 +913,7 @@ def build_review_context(
     advisory findings, fill the space that's left.
     """
     app_slug = _bare_login(app_login)
+    author_decides = _can_decide(_context_role(pr_author, pr_author_type, pr_author_association, pr_author, repo_private) or "")
     # Everything there is to show, as (tier, date, position, kind, item). Lower tiers matter more.
     candidates: list[tuple[int, str, int, str, dict[str, Any]]] = []
 
@@ -935,21 +941,23 @@ def build_review_context(
         parsed = _parse_thread_finding(thread, first.get("body") or "") if is_app else None
         if parsed:
             state["location"] = parsed["location"]
-            replies, recheck, _ = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
+            replies, recheck, latest_human = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
             commit = ((first.get("originalCommit") or {}).get("oid")) or ""
             all_shown = len(replies) <= CONTEXT_MAX_THREAD_POSTS and all(
                 _graphql_post(c, pr_author, repo_private)
                 or (_is_app_author(c.get("author") or {}, app_slug) and parse_thread_marker(c.get("body") or ""))
                 for c in nodes[1:]
             )
-            # As in evaluate_pr_state.
-            cleared = recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
-            if parsed["severity"] in BLOCKING_SEVERITIES and not cleared and not state["resolved_trusted"]:
+            blocks = parsed["severity"] in BLOCKING_SEVERITIES and not _recheck_clears(recheck) and not state["resolved_trusted"]
+            if blocks:
                 tier = 1
             elif (recheck and recheck.get("accepted")) or any(_is_decision(reply) for reply in replies):
                 tier = 2
             else:
                 tier = 3 if replies or state["thread"] == "resolved" else 5
+            # Nobody has replied since it was raised or last re-checked. As in pending_thread_checks.
+            waits = state["thread"] == "open" and latest_human <= (_settled_through(recheck) if recheck else 0)
+            unanswered = blocks and waits and author_decides
             add(
                 "finding",
                 tier,
@@ -962,6 +970,8 @@ def build_review_context(
                     **state,
                     "body": _truncate(parsed["body"]),
                     "replies": replies[-CONTEXT_MAX_THREAD_POSTS:],
+                    "anchor": f"discussion_r{first.get('databaseId')}",  # See finding_comment_id.
+                    **({"unanswered": True} if unanswered else {}),  # See unanswered_blockers.
                     **({"accepted": True} if recheck and recheck.get("accepted") else {}),  # Recorded by a re-check.
                     **({} if all_shown else {"incomplete": True}),
                 },
@@ -1201,6 +1211,33 @@ def discussion_posts(context: dict[str, Any]) -> dict[str, list[dict[str, Any]]]
     return posts
 
 
+def finding_comment_id(finding: dict[str, Any]) -> int | None:
+    """The comment that raised a finding of a review context, which a review's marker names its thread by."""
+    match = re.fullmatch(r"discussion_r(\d+)", str(finding.get("anchor") or ""))
+    return int(match.group(1)) if match else None
+
+
+def unanswered_blockers(context: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The P0/P1 findings of a review context that nothing has cleared, whose open thread waits for a person's answer.
+
+    By render_discussion's id. A review that finds one of these again can count its thread instead of opening another, which
+    makes the thread block again if a clean review came after it. One with a reply that no re-check has answered yet isn't
+    here: a repeat posts and blocks whatever becomes of that reply. There are none unless the PR's author can decide.
+    """
+    findings = enumerate(context.get("findings") or [], 1)
+    return {f"T{i}": f for i, f in findings if f.get("unanswered") and finding_comment_id(f)}
+
+
+def open_finding_threads(threads: list[dict[str, Any]], app_slug: str) -> set[int]:
+    """The findings, by comment id, whose thread is open and that no re-check has cleared."""
+    found = set()
+    for thread in threads:
+        nodes = (thread.get("comments") or {}).get("nodes") or []
+        if nodes and not thread.get("isResolved") and not _recheck_clears(_thread_posts(nodes, "", app_slug, "", False)[1]):
+            found.add(nodes[0].get("databaseId"))
+    return found
+
+
 def render_context_instructions(context: dict[str, Any], reviewer: str) -> str:
     """Render review rules plus the PR's description, discussion and earlier findings."""
     label = REVIEWER_LABELS[reviewer]
@@ -1315,6 +1352,11 @@ def parse_thread_marker(body: str) -> dict[str, Any] | None:
     if parsed.get("severity") not in BADGES or not isinstance(parsed.get("seen"), int):
         return None
     return parsed
+
+
+def _recheck_clears(recheck: dict[str, Any] | None) -> bool:
+    """Whether a finding's latest re-check withdrew it or lowered it below P1, so it no longer blocks."""
+    return bool(recheck) and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
 
 
 def _settled_through(check: dict[str, Any]) -> int:
@@ -1795,9 +1837,23 @@ def format_thread_reply(*, reviewer: str, model: str, commit: str, check: dict[s
 
 
 def render_settled_check_prompt(
-    findings: list[dict[str, Any]], context: dict[str, Any], *, base_sha: str, head_sha: str
+    findings: list[dict[str, Any]],
+    context: dict[str, Any],
+    *,
+    base_sha: str,
+    head_sha: str,
+    waiting: dict[str, dict[str, Any]] | None = None,
 ) -> str:
-    """Prompt for matching Claude's findings to what people already answered on the pull request."""
+    """Prompt for matching Claude's findings to what people already answered on the pull request.
+
+    And to the earlier findings in `waiting` (see unanswered_blockers), if there are any.
+    """
+    open_thread = [
+        "- `open_thread`: the id of the earlier finding that already reports this same problem, if it is one of these, whose "
+        f"threads are open and wait for an answer: {', '.join(waiting)}. Decide this on its own, whatever you gave for "
+        "`same_as` and `answer`. The same problem means the same as above, so one fix, or one answer from a person, must "
+        "settle both findings. Leave it empty if none does or you aren't sure.",
+    ] if waiting else []
     lines = [
         "You are the second step of a code review. The first step looked for bugs in this pull request without seeing "
         "its discussion, so some of its findings may repeat a problem people have already answered. For each finding, "
@@ -1829,6 +1885,7 @@ def render_settled_check_prompt(
         "in \"…\" was shortened: never quote from it, as the missing part could change what it says. Otherwise leave it empty.",
         "- `by`: the login of the person who wrote those words, as in the item's `author`.",
         "- `reason`: one sentence.",
+        *open_thread,
         "",
         "An acceptance is final at every severity. Report it as an acceptance even if you disagree with it. But accepting "
         "one problem doesn't accept another: a finding wrongly matched to an answer is a bug nobody sees.",
@@ -1837,13 +1894,33 @@ def render_settled_check_prompt(
         "",
         'Return only a JSON object with one entry per finding, in order: {"findings": [{"finding": "F1", "same_as": "T3" or "", '
         '"answer": "acceptance", "explanation", "claimed_fix", "reversal" or "none", "quote": "...", "by": "...", '
-        '"reason": "..."}]}.',
+        '"reason": "..."' + (', "open_thread": "T3" or ""' if waiting else "") + "}]}.",
         "",
     ]
     for i, finding in enumerate(findings, 1):
         location = f"{finding.get('file') or ''}:{finding.get('line') or 0}"
         lines += [f'<new_finding id="F{i}" location="{_neutralize(location)}">', _neutralize(finding.get("body") or ""), "</new_finding>"]
     return "\n".join([*lines, "", *render_discussion(context, with_ids=True)])
+
+
+def _item_id(value: Any) -> str:
+    """An id as render_discussion and render_settled_check_prompt show it, from a model's answer."""
+    return str(value or "").strip(" []").upper()
+
+
+def _finding_answers(data: Any, findings: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """The answer to render_settled_check_prompt for each finding, by position. One not answered, or answered twice, is left out."""
+    answers = data.get("findings") if isinstance(data, dict) else None
+    if not isinstance(answers, list):
+        raise ReviewParseError("The check against the discussion returned no list of findings.")
+    by_finding: dict[str, list[dict[str, Any]]] = {}
+    for answer in answers:
+        if isinstance(answer, dict):
+            by_finding.setdefault(_item_id(answer.get("finding")), []).append(answer)
+    given = {position: by_finding.get(f"F{position + 1}") or [] for position in range(len(findings))}
+    if not any(given.values()):
+        raise ReviewParseError("The check against the discussion named none of the findings.")
+    return {position: matches[0] for position, matches in given.items() if len(matches) == 1}
 
 
 def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -1858,19 +1935,7 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """
-    answers = data.get("findings") if isinstance(data, dict) else None
-    if not isinstance(answers, list):
-        raise ReviewParseError("The check against the discussion returned no list of findings.")
-
-    def item_id(value: Any) -> str:
-        return str(value or "").strip(" []").upper()
-
-    by_finding: dict[str, list[dict[str, Any]]] = {}
-    for answer in answers:
-        if isinstance(answer, dict):
-            by_finding.setdefault(item_id(answer.get("finding")), []).append(answer)
-    if not any(f"F{i}" in by_finding for i in range(1, len(findings) + 1)):
-        raise ReviewParseError("The check against the discussion named none of the findings.")
+    answers = _finding_answers(data, findings)
     items = discussion_posts(context)
     findings_shown, discussions = context.get("findings") or [], context.get("discussions") or []
     recorded = {f"T{i}" for i, f in enumerate(findings_shown, 1) if f.get("accepted")}
@@ -1881,14 +1946,10 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
         if thread.get("incomplete") or any(post.get("cut") and post.get("role") != "AI reviewer" for post in posts)
     }
     settled: dict[int, dict[str, Any]] = {}
-    for position in range(len(findings)):
-        matches = by_finding.get(f"F{position + 1}") or []
-        if len(matches) != 1:
-            continue  # Not answered, or answered twice: post it.
-        [match] = matches
+    for position, match in answers.items():
         if str(match.get("answer") or "").strip().lower() != "acceptance":
             continue
-        item = item_id(match.get("same_as"))
+        item = _item_id(match.get("same_as"))
         login = str(match.get("by") or "").strip().lstrip("@").lower()
         quote = str(match.get("quote") or "")
         posts = [
@@ -1905,6 +1966,37 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
         else:
             print(f"Finding {position + 1} isn't settled: {item or 'no item'} has no such acceptance by {login or 'anyone'} that counts.")
     return settled
+
+
+def match_open_threads(
+    data: Any, findings: list[dict[str, Any]], waiting: dict[str, dict[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Which blocking findings repeat one in `waiting` (see unanswered_blockers), by position, from the same answer.
+
+    Such a finding opens no thread of its own: an answer in that thread clears both. So one that may be a different problem
+    has to post as usual. That's one on another file, and any whose thread another finding is matched to as well, since at
+    most one is sure to be its problem. To know that, every finding needs one clear entry in the answer, or all of them post.
+    Findings already marked as settled need no thread.
+    """
+    entries = [(position, answer.get("open_thread")) for position, answer in _finding_answers(data, findings).items()]
+    if not len(entries) == len(findings) == len(data["findings"]) or not all(
+        isinstance(item, str) and re.fullmatch(r"(?:T\d+)?", _item_id(item)) for _, item in entries
+    ):
+        if waiting:
+            print("The answer doesn't give each finding one open thread or none, so none is reused.")
+        return {}
+    named = {position: waiting[_item_id(item)] for position, item in entries if _item_id(item) in waiting}
+    matched: dict[int, dict[str, Any]] = {}
+    for position, thread in named.items():
+        if not _blocks(findings[position]):
+            continue
+        file_path = findings[position].get("file") or ""
+        same_file = bool(file_path) and f"{thread['location']}:".startswith(f"{file_path}:")
+        if same_file and sum(other is thread for other in named.values()) == 1:
+            matched[position] = {"id": finding_comment_id(thread), "reviewer": thread["reviewer"]}
+        else:
+            print(f"Finding {position + 1} gets its own thread: it isn't clearly the problem in comment {finding_comment_id(thread)}.")
+    return matched
 
 
 def build_codex_custom_prompt(*, review_base: str, merge_base: str, instructions: str) -> str:
@@ -3055,17 +3147,19 @@ def cmd_resolve_threads(_args: argparse.Namespace) -> int:
 def check_against_discussion(
     findings: list[dict[str, Any]], context: dict[str, Any], *, base_sha: str, head_sha: str, **run_args: Any
 ) -> dict[str, Any] | None:
-    """Mark the findings people already settled on the pull request, with one more Claude call.
+    """Mark the findings people already settled on the pull request, and those whose thread is still open, with one more Claude call.
 
     Returns what the review summary says about the check, or None if there was nothing to check.
     If the call fails, no finding is marked, so they all post and block as usual.
     """
-    if not findings or not any(_can_decide(str(p.get("role") or "")) for posts in discussion_posts(context).values() for p in posts):
+    waiting = unanswered_blockers(context) if any(map(_blocks, findings)) else {}
+    decided = any(_can_decide(str(p.get("role") or "")) for posts in discussion_posts(context).values() for p in posts)
+    if not findings or not (decided or waiting):
         return None
     for attempt in range(2):
         start = time.monotonic()
         try:
-            prompt = render_settled_check_prompt(findings, context, base_sha=base_sha, head_sha=head_sha)
+            prompt = render_settled_check_prompt(findings, context, base_sha=base_sha, head_sha=head_sha, waiting=waiting)
             answer = _run_claude_thread_check(prompt=prompt, required_key="findings", **run_args)
             settled = settle_findings(answer, findings, context)
         except Exception as exc:  # noqa: BLE001 - the review itself is done, so it still posts.
@@ -3077,6 +3171,8 @@ def check_against_discussion(
             continue
         for position, how in settled.items():
             findings[position]["settled"] = how
+        for position, thread in match_open_threads(answer, findings, waiting).items():
+            findings[position]["open_thread"] = thread
         return {"completed": True, **review_context_stats(context)}
     return {"completed": False}
 
@@ -3265,10 +3361,11 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
         return 1
 
     output_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
-    settled = sum(1 for f in result_payload["findings"] if f.get("settled"))
+    settled, repeats = (sum(1 for f in result_payload["findings"] if f.get(mark)) for mark in ("settled", "open_thread"))
     print(
         f"{REVIEWER_LABELS[reviewer]} review completed on {head_sha[:7]}: "
-        f"{len(result_payload['findings'])} finding(s), {sum(map(_blocks, result_payload['findings']))} blocking, {settled} already settled."
+        f"{len(result_payload['findings'])} finding(s), {sum(map(_blocks, result_payload['findings']))} blocking "
+        f"({repeats} in a thread that's already open), {settled} already settled."
     )
     return 0
 
@@ -3289,8 +3386,9 @@ def _blocks(finding: dict[str, Any]) -> bool:
 
 
 def _gets_thread(finding: dict[str, Any], thread_non_blocking: bool) -> bool:
-    # Always thread blockers when possible. Advisory feedback can go in the summary, and settled findings always do.
-    return _blocks(finding) or (thread_non_blocking and not finding.get("settled"))
+    # Always thread blockers when possible, unless their thread is already open. Advisory feedback can go in the summary,
+    # and settled findings always do.
+    return not (finding.get("settled") or finding.get("open_thread")) and (_blocks(finding) or thread_non_blocking)
 
 
 def wants_file_thread(finding: dict[str, Any], diff_hunks: dict[str, list[list[int]]]) -> bool:
@@ -3302,17 +3400,20 @@ def wants_file_thread(finding: dict[str, Any], diff_hunks: dict[str, list[list[i
     """
     file_path = finding.get("file") or ""
     return (
-        _blocks(finding)
+        _gets_thread(finding, thread_non_blocking=False)
         and bool(file_path)
         and file_path in diff_hunks
         and place_finding_inline(finding, diff_hunks) is None
     )
 
 
-def _settled_entry(finding: dict[str, Any], pr_url: str) -> str:
-    """A settled finding in the review summary: who settled it, linked, and the finding in full in case it's a different problem."""
-    how = finding["settled"]
-    link = f"[{how['by']} accepted it]({pr_url}{'#' if how['anchor'] else ''}{how['anchor']})"
+def _unthreaded_entry(finding: dict[str, Any], pr_url: str) -> str:
+    """A finding that opens no thread, in the review summary: a link to why, and the finding in full in case it's a different problem."""
+    if how := finding.get("settled"):
+        link = f"[{how['by']} accepted it]({pr_url}{'#' if how['anchor'] else ''}{how['anchor']})"
+    else:
+        thread = finding["open_thread"]
+        link = f"Raised again. It blocks until [{thread['reviewer']}'s open thread]({pr_url}#discussion_r{thread['id']}) is answered."
     location = f"{finding['file']}:{finding['line']}" if finding.get("line") else finding.get("file")
     title = f"**{finding['severity']}: {finding['title'].strip()}**" + (f" (`{location}`)" if location else "")
     return f"{title}\n{link}\n\n<details><summary>The finding</summary>\n\n{finding['body'].strip()}\n\n</details>"
@@ -3332,7 +3433,8 @@ def build_review_submission(
     `file_threads` maps a finding's position in `result["findings"]` to the file-level thread
     already posted for it; the review's marker records those threads as its own. With
     `thread_non_blocking` off, advisory findings are listed in the summary only. Findings people
-    already settled (see check_against_discussion) are listed there too, and never block.
+    already settled (see check_against_discussion) are listed there too, and never block. So are
+    those that repeat one with an open thread, but they do block: the marker records that thread.
     """
     reviewer = result["reviewer"]
     label = REVIEWER_LABELS[reviewer]
@@ -3343,6 +3445,7 @@ def build_review_submission(
     file_threads = dict(file_threads or {})
     blocking_count = sum(map(_blocks, findings))
     settled = [f for f in findings if f.get("settled")]
+    repeats = [f for f in findings if f.get("open_thread")]
     marker = make_review_marker(
         reviewer=reviewer,
         commit=commit,
@@ -3351,6 +3454,7 @@ def build_review_submission(
         blocking_count=blocking_count,
         finding_count=len(findings),
         threads=sorted(file_threads.values()),
+        repeats=sorted(f["open_thread"]["id"] for f in repeats),
     )
 
     if status != "completed":
@@ -3370,7 +3474,7 @@ def build_review_submission(
     unthreaded: list[dict[str, Any]] = []  # No line or file in the diff to put a thread on.
     summary_only: list[dict[str, Any]] = []  # Advisory feedback.
     for position, finding in enumerate(findings):
-        if position in file_threads or finding.get("settled"):
+        if position in file_threads or finding.get("settled") or finding.get("open_thread"):
             continue
         if not _gets_thread(finding, thread_non_blocking):
             summary_only.append(finding)
@@ -3411,7 +3515,8 @@ def build_review_submission(
         if check and check["completed"]:
             parts.append(
                 f"_Checked against {check['findings']} earlier finding(s) and {check['posts']} post(s) from the PR author "
-                f"and collaborators. Already settled: {len(settled) or 'none'}._"
+                f"and collaborators. Already settled: {len(settled) or 'none'}."
+                f"{f' Already in an open thread: {len(repeats)}.' if repeats else ''}_"
             )
         elif check:
             parts.append("_Couldn't check these findings against the PR discussion, so some may already be settled._")
@@ -3422,9 +3527,12 @@ def build_review_submission(
             if listed:
                 rendered = [format_finding_markdown(reviewer, f, include_location=True) for f in listed]
                 parts.append(heading + "\n\n" + "\n\n---\n\n".join(rendered))
+        if repeats:
+            intro = "These repeat earlier findings whose threads are still open, so they open no new thread. One answer in that thread covers both."
+            parts.append("\n\n".join([OPEN_FINDINGS_HEADING, intro, *(_unthreaded_entry(f, pr_url) for f in repeats)]))
         if settled:
             intro = "People already accepted these on this pull request, so they open no thread and don't block merging."
-            parts.append("\n\n".join([SETTLED_FINDINGS_HEADING, intro, *(_settled_entry(f, pr_url) for f in settled)]))
+            parts.append("\n\n".join([SETTLED_FINDINGS_HEADING, intro, *(_unthreaded_entry(f, pr_url) for f in settled)]))
         parts.append(f"Run: {run_url}")
         parts.append(marker)
         return "\n\n".join(parts)
@@ -3435,7 +3543,7 @@ def build_review_submission(
         "event": "COMMENT",
         "body": compose_body(
             [
-                ("### Findings" if len(unthreaded) == len(findings) - len(settled) else "### Findings (outside diff hunks)", unthreaded),
+                ("### Findings" if len(unthreaded) == len(findings) - len(settled) - len(repeats) else "### Findings (outside diff hunks)", unthreaded),
                 non_blocking_section,
             ]
         ),
@@ -3485,6 +3593,18 @@ def cmd_post_review(args: argparse.Namespace) -> int:
             thread_non_blocking = not reviewed_before(reviews_raw, f"{app_slug}[bot]", reviewer)
         except (RuntimeError, ValueError) as exc:
             print(f"Could not read earlier reviews, so every finding gets a thread: {exc}", file=sys.stderr)
+
+    repeats = [f for f in findings if f.get("open_thread")]
+    if repeats:
+        # Whoever cleared a thread while the review ran hadn't seen that it found the problem again, so that finding posts.
+        try:
+            still_open = open_finding_threads(fetch_review_threads(repo, pr, token), app_slug) if app_slug else set()
+        except Exception as exc:  # noqa: BLE001 - without the threads, every finding posts.
+            still_open = set()
+            print(f"Could not read the review threads, so every finding gets its own: {exc}", file=sys.stderr)
+        for finding in repeats:
+            if finding["open_thread"]["id"] not in still_open:
+                del finding["open_thread"]
 
     # GitHub's create-review call can't take file-level comments, so they're posted first and
     # the review's marker records them as its own threads.
@@ -3593,19 +3713,25 @@ def evaluate_pr_state(
     def idx(sha: str) -> int:
         return commit_index.get(sha, missing_idx)
 
-    # A file-level finding thread is posted on its own, so GitHub files it under another review;
-    # the reviewer's review lists it in its marker.
-    thread_owner: dict[Any, Any] = {}
+    # The reviews a finding's thread counts for: the one GitHub files it under, and each that lists it in its marker.
+    # That's the review it belongs to if it's a file-level thread, which is posted on its own, and any that found the same
+    # problem while the thread was open. An answer in the thread clears it for all of them.
+    listed_by: dict[Any, set[Any]] = {}
+    found_again_on: dict[tuple[Any, Any], str] = {}  # The commit of a review that found an earlier one's problem again.
     for rev in reviews:
         if rev.get("login") != app_login:
             continue
-        marker = parse_review_marker(rev.get("body") or "")
-        for comment_id in (marker or {}).get("threads") or []:
-            if isinstance(comment_id, int) and not isinstance(comment_id, bool):
-                thread_owner[comment_id] = rev.get("id")
+        marker = parse_review_marker(rev.get("body") or "") or {}
+        for key in ("threads", "repeats"):
+            for comment_id in marker.get(key) or []:
+                if not isinstance(comment_id, int) or isinstance(comment_id, bool):
+                    continue
+                listed_by.setdefault(comment_id, set()).add(rev.get("id"))
+                if key == "repeats":
+                    found_again_on[comment_id, rev.get("id")] = marker["commit"]
 
-    def owner(c: dict[str, Any]) -> Any:
-        return thread_owner.get(c.get("id"), c.get("review"))
+    def owners(c: dict[str, Any]) -> set[Any]:
+        return {c.get("review"), *listed_by.get(c.get("id"), ())}
 
     # Map review_id -> count of blocking inline comments authored by the app,
     # and carry forward any legacy chatgpt-codex-connector[bot] P0/P1 blockers during cutover.
@@ -3615,8 +3741,8 @@ def evaluate_pr_state(
         if c.get("reply") is not None or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
             continue
         if c.get("login") == app_login:
-            rid = owner(c)
-            inline_blocking_by_review[rid] = inline_blocking_by_review.get(rid, 0) + 1
+            for rid in owners(c):
+                inline_blocking_by_review[rid] = inline_blocking_by_review.get(rid, 0) + 1
         elif c.get("login") == LEGACY_CODEX_BOT and c.get("commit"):
             if c.get("id") not in resolved_ids:
                 legacy_codex_blocking_commits.append(str(c["commit"]))
@@ -3627,7 +3753,8 @@ def evaluate_pr_state(
     #    stale one from an overlapping run can't override it. One that recorded an acceptance
     #    beats them all; or
     # 2. Its review thread was resolved by a trusted person (collaborator / private-repo member).
-    # A re-check is a reply, or a marker on the finding itself when it answered without one.
+    # A re-check is a reply, or a marker on the finding itself when it answered without one. For a review that found the
+    # problem again on a newer commit than the re-check read, only one that recorded an acceptance counts.
     latest_recheck: dict[Any, dict[str, Any]] = {}
     recheck_order: dict[Any, tuple[int, int]] = {}
     for c in inline_comments:
@@ -3638,29 +3765,34 @@ def evaluate_pr_state(
             if order and target is not None and order >= recheck_order.get(target, (0, 0)):
                 latest_recheck[target] = recheck
                 recheck_order[target] = order
+
+    def clears(c: dict[str, Any], rid: Any) -> bool:
+        if c["id"] in resolved_ids:
+            return True
+        recheck, commit = latest_recheck.get(c["id"]), found_again_on.get((c["id"], rid))
+        if not _recheck_clears(recheck):
+            return False
+        return commit is None or bool(recheck.get("accepted")) or idx(str(recheck.get("commit"))) <= idx(commit)
+
     cleared_by_review: dict[Any, int] = {}
-    cleared_ids: set[Any] = set()
+    cleared: set[tuple[Any, Any]] = set()  # (comment, review)
     for c in inline_comments:
         if c.get("reply") is not None or c.get("login") != app_login or c.get("id") is None:
             continue
         if not BLOCKING_BADGE_RE.search(c.get("body") or ""):
             continue
-        recheck = latest_recheck.get(c["id"])
-        recheck_cleared = bool(
-            recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
-        )
-        if recheck_cleared or c["id"] in resolved_ids:
-            rid = owner(c)
-            cleared_by_review[rid] = cleared_by_review.get(rid, 0) + 1
-            cleared_ids.add(c["id"])
+        for rid in owners(c):
+            if clears(c, rid):
+                cleared_by_review[rid] = cleared_by_review.get(rid, 0) + 1
+                cleared.add((c["id"], rid))
 
     def outstanding(review: dict[str, Any]) -> list[str]:
         """The blocking findings of `review` nothing has cleared, linked, for the gate comment."""
         lines = []
         for c in inline_comments:
-            if c.get("reply") is not None or c.get("login") != app_login or owner(c) != review.get("id"):
+            if c.get("reply") is not None or c.get("login") != app_login or review.get("id") not in owners(c):
                 continue
-            if c.get("id") in cleared_ids or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
+            if (c.get("id"), review.get("id")) in cleared or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
                 continue
             parsed = parse_rendered_finding(c.get("body") or "", with_location=False)
             if parsed:
@@ -3699,8 +3831,8 @@ def evaluate_pr_state(
         status = marker.get("status")
         marker_blocking = int(marker.get("blocking_count") or 0)
         inline_blocking = inline_blocking_by_review.get(rev.get("id"), 0)
-        cleared = cleared_by_review.get(rev.get("id"), 0)
-        effective_blocking = max(0, max(marker_blocking, inline_blocking) - cleared)
+        cleared_count = cleared_by_review.get(rev.get("id"), 0)
+        effective_blocking = max(0, max(marker_blocking, inline_blocking) - cleared_count)
 
         if commit == head_sha:
             latest_head_status[reviewer] = status
@@ -3709,7 +3841,7 @@ def evaluate_pr_state(
         if status == "completed" and effective_blocking == 0 and commit in commit_index:
             prev = passing[reviewer]
             if prev is None or key > prev[0]:
-                passing[reviewer] = (key, commit, str(marker.get("model") or ""), cleared > 0)
+                passing[reviewer] = (key, commit, str(marker.get("model") or ""), cleared_count > 0)
         elif effective_blocking > 0:
             prev_blk = blocking[reviewer]
             if prev_blk is None or key > prev_blk[0]:

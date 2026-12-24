@@ -644,6 +644,7 @@ def make_review_marker(
     blocking_count: int,
     finding_count: int,
     threads: list[int] | None = None,
+    repeats: list[int] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "blocking_count": blocking_count,
@@ -654,9 +655,11 @@ def make_review_marker(
         "status": status,
     }
     if threads:
-        # Finding threads outside the review itself: its file-level ones, which GitHub can only post that way, and earlier
-        # ones it found again. evaluate_pr_state counts them as its own.
+        # File-level finding threads, which GitHub can only post outside the review itself.
         payload["threads"] = list(threads)
+    if repeats:
+        # The threads of earlier findings that this review found again. They block it too.
+        payload["repeats"] = list(repeats)
     return f"<!-- gradiated-ai-review:v1 {json.dumps(payload, separators=(',', ':'), sort_keys=True)} -->"
 
 
@@ -1972,13 +1975,17 @@ def match_open_threads(
 
     Such a finding opens no thread of its own: an answer in that thread clears both. So one that may be a different problem
     has to post as usual. That's one on another file, and any whose thread another finding is matched to as well, since at
-    most one is sure to be its problem. Findings already marked as settled need no thread.
+    most one is sure to be its problem. To know that, every finding needs one clear entry in the answer, or all of them post.
+    Findings already marked as settled need no thread.
     """
-    named = {
-        position: thread
-        for position, answer in _finding_answers(data, findings).items()
-        if (thread := waiting.get(_item_id(answer.get("open_thread"))))
-    }
+    entries = [(position, answer.get("open_thread")) for position, answer in _finding_answers(data, findings).items()]
+    if not len(entries) == len(findings) == len(data["findings"]) or not all(
+        isinstance(item, str) and re.fullmatch(r"(?:T\d+)?", _item_id(item)) for _, item in entries
+    ):
+        if waiting:
+            print("The answer doesn't give each finding one open thread or none, so none is reused.")
+        return {}
+    named = {position: waiting[_item_id(item)] for position, item in entries if _item_id(item) in waiting}
     matched: dict[int, dict[str, Any]] = {}
     for position, thread in named.items():
         if not _blocks(findings[position]):
@@ -3446,7 +3453,8 @@ def build_review_submission(
         status=status,
         blocking_count=blocking_count,
         finding_count=len(findings),
-        threads=sorted({*file_threads.values(), *(f["open_thread"]["id"] for f in repeats)}),
+        threads=sorted(file_threads.values()),
+        repeats=sorted(f["open_thread"]["id"] for f in repeats),
     )
 
     if status != "completed":
@@ -3709,15 +3717,18 @@ def evaluate_pr_state(
     # That's the review it belongs to if it's a file-level thread, which is posted on its own, and any that found the same
     # problem while the thread was open. An answer in the thread clears it for all of them.
     listed_by: dict[Any, set[Any]] = {}
-    commit_reviewed: dict[Any, str] = {}
+    found_again_on: dict[tuple[Any, Any], str] = {}  # The commit of a review that found an earlier one's problem again.
     for rev in reviews:
         if rev.get("login") != app_login:
             continue
-        marker = parse_review_marker(rev.get("body") or "")
-        commit_reviewed[rev.get("id")] = (marker or {}).get("commit") or ""
-        for comment_id in (marker or {}).get("threads") or []:
-            if isinstance(comment_id, int) and not isinstance(comment_id, bool):
+        marker = parse_review_marker(rev.get("body") or "") or {}
+        for key in ("threads", "repeats"):
+            for comment_id in marker.get(key) or []:
+                if not isinstance(comment_id, int) or isinstance(comment_id, bool):
+                    continue
                 listed_by.setdefault(comment_id, set()).add(rev.get("id"))
+                if key == "repeats":
+                    found_again_on[comment_id, rev.get("id")] = marker["commit"]
 
     def owners(c: dict[str, Any]) -> set[Any]:
         return {c.get("review"), *listed_by.get(c.get("id"), ())}
@@ -3758,10 +3769,10 @@ def evaluate_pr_state(
     def clears(c: dict[str, Any], rid: Any) -> bool:
         if c["id"] in resolved_ids:
             return True
-        recheck, commit = latest_recheck.get(c["id"]), commit_reviewed.get(rid, "")
+        recheck, commit = latest_recheck.get(c["id"]), found_again_on.get((c["id"], rid))
         if not _recheck_clears(recheck):
             return False
-        return bool(recheck.get("accepted")) or c.get("commit") == commit or idx(str(recheck.get("commit"))) <= idx(commit)
+        return commit is None or bool(recheck.get("accepted")) or idx(str(recheck.get("commit"))) <= idx(commit)
 
     cleared_by_review: dict[Any, int] = {}
     cleared: set[tuple[Any, Any]] = set()  # (comment, review)

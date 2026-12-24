@@ -3459,6 +3459,27 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 fixture["threads"] += others
                 self.assertEqual(self._push(fixture, [answers])["gate"], gate)
 
+    def test_acceptance_in_a_finding_thread_with_a_missing_post_settles_nothing(self):
+        def recheck(seen: int, **outcome) -> tuple:
+            check = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "OK.", "seen": seen, **outcome}
+            return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="claude", model="m", commit=MID, check=check))
+
+        refuses = ("alice", "User", "MEMBER", "Won't fix.")
+        answers = {"findings": [self._answer(f"F{i}", quote="Won't fix") for i in (1, 2)]}
+        for name, before, shown in (
+            ("every post is shown", [("sam", "User", "MEMBER", "Hm.")] * 8, True),
+            ("the bot's own answers are posts it shows", [("sam", "User", "MEMBER", "Hm."), recheck(1001, verdict="keep")], True),
+            ("by another bot", [("linter", "Bot", "NONE", "Should this be renamed?")], False),
+            ("by an outsider", [("someone", "User", "NONE", "Should this be renamed?")], False),
+            ("more than 10 replies", [("sam", "User", "MEMBER", "Should this be renamed?")] * 10, False),
+        ):
+            replies = [*before, refuses]
+            for recorded in (False, True):
+                with self.subTest(name, recorded=recorded):
+                    answer = [recheck(1000 + len(replies), accepted=True)] if recorded else []
+                    result = self._push(self._fixture([*replies, *answer], roles={"someone": "read"}), [answers])
+                    self.assertEqual(result["gate"], "success" if shown or recorded else "failure")
+
     def test_recorded_acceptance_in_other_words_stands_on_a_long_discussion(self):
         skips = f"Let's skip this one. {'Filler. ' * 60}"
         crowd = [

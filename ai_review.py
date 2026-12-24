@@ -919,6 +919,11 @@ def build_review_context(
             state["location"] = parsed["location"]
             replies, recheck, _ = _thread_posts(nodes, parsed["reviewer"], app_slug, pr_author, repo_private)
             commit = ((first.get("originalCommit") or {}).get("oid")) or ""
+            all_shown = len(replies) <= CONTEXT_MAX_THREAD_POSTS and all(
+                _graphql_post(c, pr_author, repo_private)
+                or (_is_app_author(c.get("author") or {}, app_slug) and parse_thread_marker(c.get("body") or ""))
+                for c in nodes[1:]
+            )
             # As in evaluate_pr_state.
             cleared = recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
             if parsed["severity"] in BLOCKING_SEVERITIES and not cleared and not state["resolved_trusted"]:
@@ -940,6 +945,7 @@ def build_review_context(
                     "body": _truncate(parsed["body"]),
                     "replies": replies[-CONTEXT_MAX_THREAD_POSTS:],
                     **({"accepted": True} if recheck and recheck.get("accepted") else {}),  # Recorded by a re-check.
+                    **({} if all_shown else {"incomplete": True}),
                 },
             )
             continue
@@ -948,7 +954,6 @@ def build_review_context(
         posts = [post for post in (_graphql_post(c, pr_author, repo_private) for c in nodes) if post]
         if posts:
             shown = posts[-CONTEXT_MAX_THREAD_POSTS:]
-            # Without every post, such as one by a bot or an outsider, what an acceptance in the thread is about isn't clear.
             incomplete = {"incomplete": True} if len(shown) != len(nodes) else {}
             add("discussion", post_tier(posts), raised_at, {**state, "comments": shown, **incomplete})
 
@@ -1820,9 +1825,9 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     The model only finds the acceptance: the words it copied must be in the item it named, in a post
     by the person it named, who must be able to decide. Then it's final, whatever else the model says.
     The quoted sentence must also use the words of an acceptance, since a reply or the description often just says
-    what the change does. Where a re-check has recorded the acceptance, any words will do. Otherwise a thread in
-    which a person's post is cut settles nothing, and neither does one that people started and that is shown without
-    all its posts: what was accepted there may not be seen.
+    what the change does. Where a re-check has recorded the acceptance, any words will do. Otherwise a thread
+    settles nothing if a person's reply in it is cut or any post is missing, such as one by another bot or an outsider:
+    what was accepted there may not be seen.
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """

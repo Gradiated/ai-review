@@ -3385,6 +3385,27 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 self.assertEqual((result["marker"]["blocking_count"], len(result["threads"])), (2, 2))
                 self._assert_posts_as(unchecked, result)
 
+    def test_description_settles_a_finding_only_where_it_says_that_is_a_decision(self):
+        does = "A missing config is read as empty"
+        for name, description, quote, gate in (
+            ("says what the change does", f"Adds retries. {does}. The API accepts both.", does, "failure"),
+            ("another sentence says it's a decision", f"No jitter, by design. {does}. Tests are out of scope.", does, "failure"),
+            ("another list item does", f"Notes:\n- No jitter, by design\n- {does}\n- Tests are out of scope", does, "failure"),
+            ("the quote runs into one that does", f"{does}. No jitter, by design.", f"{does}. No jitter", "success"),
+            ("the sentence does", f"Adds retries. {does}, which is a deliberate trade-off. More later.", does, "success"),
+            ("the sentence does, on two lines", "Adds retries. We accept that a\nmissing config is read as empty.", "missing config is read as empty", "failure"),
+            ("both lines are quoted", "Adds retries. We accept that a\nmissing config is read as empty.", "We accept that a missing config is read as empty", "success"),
+            ("it's out of scope", "Handling a missing config is out of scope.", "Handling a missing config is out of scope", "success"),
+        ):
+            with self.subTest(name):
+                answers = {"findings": [self._answer(f"F{i}", "D", quote=quote, by="joshsny") for i in (1, 2)]}
+                result = self._push(self._fixture(body=description, author_association="MEMBER"), [answers])
+                self.assertEqual((result["calls"], result["gate"]), (1, gate))
+                self.assertEqual("[joshsny accepted it](https://github.com/Gradiated/gradiated/pull/42)" in result["body"], gate == "success")
+        # In a reply or a comment, someone is answering the problem, so the model's reading of it is enough.
+        answers = {"findings": [self._answer(f"F{i}", "C1", quote=does) for i in (1, 2)]}
+        self.assertEqual(self._push(self._fixture(comments=[("alice", "MEMBER", f"Yes: {does}, and it stays that way.")]), [answers])["gate"], "success")
+
     def test_finding_the_second_call_does_not_settle_posts_and_blocks_as_before(self):
         fixture = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])
         findings = [*self.AGAIN, make_finding("P3", "Typo", line=5)]

@@ -127,6 +127,14 @@ DECISION_RE = re.compile(
     r"separate PR|later PR|tracked|ticket|ignor(?:e|ing) (?:this|it)|leav(?:e|ing)(?: this| it)? as[- ]is)\b",
     re.IGNORECASE,
 )
+# What a sentence in the PR description must say to accept a problem. Stricter than DECISION_RE, because a description
+# mostly says what the change does, and "accepts", "risks" or "tracked" can be part of that.
+STATED_DECISION_RE = re.compile(
+    r"\b(?:accept(?:ed|ing)|(?:we|I) accept|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
+    r"deliberate(?:ly)?|on purpose|by design|by decision|decided|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|"
+    r"trade-?offs?|defer(?:red|ring)?|separate PR|later PR|le(?:ft|ave|aving)(?: this| it)? as[- ]is)\b",
+    re.IGNORECASE,
+)
 # Thread re-checks: when someone replies on a finding, the reviewer that raised it re-checks
 # just that finding and answers in the thread. The answer ends with this marker.
 THREAD_MARKER_RE = re.compile(r"<!-- gradiated-ai-thread:v1 (\{.*?\}) -->")
@@ -1640,6 +1648,22 @@ def _wrote(post: dict[str, Any], quote: str) -> bool:
     return bool(words) and any(f" {words} " in f" {_plain_words(QUOTED_LINE_RE.sub('', part))} " for part in parts)
 
 
+def _states_decision(post: dict[str, Any], quote: str) -> bool:
+    """Whether a sentence that `quote` is from says it's a decision, and not just what the change does."""
+    text = QUOTED_LINE_RE.sub("", str(post.get("body") or "")[: post.get("whole")])
+    starts, ends = _sentence_breaks(text)
+    breaks = sorted({0, len(text), *starts, *ends, *(match.end() for match in re.finditer(r"\n", text))})  # A line can be a list item.
+    joined, stated = "", []
+    for start, end in zip(breaks, breaks[1:]):
+        if words := _plain_words(text[start:end]):
+            begin = len(joined)
+            joined += f"{words} "
+            if STATED_DECISION_RE.search(text[start:end]):
+                stated.append((begin, len(joined)))
+    found = re.finditer(rf"(?<!\S){re.escape(_plain_words(quote))}(?!\S)", joined)
+    return any(begin < match.end() and match.start() < end for match in found for begin, end in stated)
+
+
 def parse_thread_verdict(data: Any, original_severity: str) -> dict[str, str]:
     """Validate a re-check verdict. It can keep, lower or withdraw a finding, never raise it."""
     if not isinstance(data, dict):
@@ -1770,13 +1794,15 @@ def render_settled_check_prompt(
         "- `same_as`: the id (such as T3, H1, C2 or D) of the thread, comment or description where a person answered this "
         "same problem. The same problem has the same cause and the same consequence, even if it is worded differently or "
         "is on another line. A finding in the same place with a different cause, or a worse consequence, is a different "
-        "problem. If several items answer it, choose one with an acceptance. Leave it empty if none does or you aren't sure.",
+        "problem. If several items answer it, choose one with an acceptance, and a thread or comment before the description. "
+        "Leave it empty if none does or you aren't sure.",
         "- `answer`: what a person who can decide said about the problem there. Only an owner, member or collaborator "
         "can decide, including a PR author who is one:",
         "  - acceptance: they are leaving the problem as it is, whether or not they agree with it, for example "
         "\"accepting this risk\", \"won't fix\" or \"leaving as is\". Deferring it to a follow-up, or calling it out of scope or a "
         "deliberate trade-off, is an acceptance too. Their words must show that they know about this problem: saying what "
-        "the change does isn't enough. It isn't an acceptance if its author has since taken it back.",
+        "the change does isn't enough. In the description (D), the sentence itself must say it is a decision, such as "
+        "\"accepted\", \"out of scope\" or \"by design\". It isn't an acceptance if its author has since taken it back.",
         "  - explanation: they say why it is wrong or can't happen.",
         "  - claimed_fix: they say they fixed it, or will in this pull request.",
         "  - reversal: the finding objects to a change that was made because an earlier finding asked for it, and nobody "
@@ -1810,6 +1836,7 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
 
     The model only finds the acceptance: the words it copied must be in the item it named, in a post
     by the person it named, who must be able to decide. Then it's final, whatever else the model says.
+    In the PR description, which says what the change does, the quoted sentence must also say it's a decision.
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """
@@ -1843,6 +1870,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
             for p in items.get(item, [])
             if _can_decide(str(p.get("role") or "")) and str(p.get("author") or "").lower() == login and _wrote(p, quote)
         ]
+        if item == "D":
+            posts = [p for p in posts if _states_decision(p, quote)]
         if posts:
             settled[position] = {"by": posts[-1]["author"], "anchor": posts[-1].get("anchor") or ""}
         else:

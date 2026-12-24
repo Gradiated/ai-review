@@ -8,6 +8,7 @@ and `tailscale` CLIs so the workflow stays self-contained across repositories.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import itertools
@@ -107,7 +108,8 @@ CONTEXT_TAG_RE = re.compile(r"<(/?)(prior_review_context|finding_thread|new_find
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 WRITE_ROLES = ("admin", "maintain", "write")  # Repository roles that can request reviews and make decisions.
 CONTEXT_VERSION = 2
-CONTEXT_MAX_CHARS = 48000  # See _context_size. Passed between jobs via an env var (Linux caps one at 128 KiB).
+CONTEXT_MAX_CHARS = 96000  # See _context_size.
+CONTEXT_MAX_JSON_CHARS = 128000  # See _json_size. Passed between jobs via an env var: over 128 KiB, its step can't start.
 CONTEXT_FIELD_MAX_CHARS = 1200  # AI finding bodies.
 CONTEXT_HUMAN_MAX_CHARS = 2000  # Each human comment or reply.
 CONTEXT_DESCRIPTION_MAX_CHARS = 4000
@@ -835,10 +837,15 @@ def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] |
 def _context_size(obj: Any) -> int:
     """An item's length in the review context, without the marks that only the check of Claude's findings uses.
 
-    So they don't cost Codex any of the discussion. The largest, an anchor, is shorter than the rest of the shortest
-    post, so they can't double the context.
+    So they don't cost Codex any of the discussion, unless the context reaches CONTEXT_MAX_JSON_CHARS with them, which
+    takes hundreds of very short posts.
     """
     return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|incomplete)":true)', "", json.dumps(obj, separators=(",", ":"))))
+
+
+def _json_size(obj: Any) -> int:
+    """An item's length as it's passed between jobs, marks included. JSON is ASCII here, so this is also its bytes."""
+    return len(json.dumps(obj, separators=(",", ":")))
 
 
 def _is_decision(post: dict[str, str]) -> bool:
@@ -1045,22 +1052,27 @@ def build_review_context(
         return None
 
     empty = {"v": CONTEXT_VERSION, "description": description, "findings": [], "discussions": [], "comments": [], "omitted": 0}
-    budget = max_chars - 16 - _context_size(empty)  # Small margin for the final `omitted` digits.
+    # What each limit has left, with a small margin for the final `omitted` digits.
+    limits = ((_context_size, max_chars), (_json_size, CONTEXT_MAX_JSON_CHARS))
+    room = [(size, limit - 16 - size(empty)) for size, limit in limits]
+
+    def fits(items: list[dict[str, Any]]) -> bool:
+        return all(sum(size(item) + 1 for item in items) <= left for size, left in room)
+
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]), reverse=True)
     shown = [item for *_, item in candidates]
     important = [item for tier, *_, item in candidates if tier <= 3]
-    if sum(_context_size(item) + 1 for item in important) > budget:
+    if not fits(important):
         for cut in CONTEXT_CUTS:
             shown = [_shorten_context_item(item, cut) for item in important]
-            if sum(_context_size(item) + 1 for item in shown) <= budget:
+            if fits(shown):
                 break
 
     kept: dict[str, list[tuple[int, dict[str, Any]]]] = {"finding": [], "discussion": [], "comment": []}
     for (tier, _, position, kind, _), item in zip(candidates, shown):
-        cost = _context_size(item) + 1
-        if cost <= budget:
+        if fits([item]):
             kept[kind].append((position, item))
-            budget -= cost
+            room = [(size, left - size(item) - 1) for size, left in room]
         elif tier <= 3:
             break  # Nothing older or less important takes its place.
 
@@ -2523,7 +2535,6 @@ def _codex_common_args(*, model: str, effort: str, gateway_url: str) -> list[str
     return [
         "--ignore-user-config",
         "--ignore-rules",
-        "--ephemeral",
         "-m",
         model,
         "-c",
@@ -2543,6 +2554,29 @@ def _codex_common_args(*, model: str, effort: str, gateway_url: str) -> list[str
         "-c",
         'model_providers.proxy.wire_api="responses"',
     ]
+
+
+# What _log_usage logs, by the CLIs' own names. Codex counts cached tokens in its `input_tokens` too; Claude doesn't.
+USAGE_FIELDS = (
+    "prompt_characters", "input_tokens", "cached_input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+    "output_tokens", "total_cost_usd",
+)
+
+
+def _log_usage(call: str, prompt: str, read_usage: Callable[[], dict[str, Any]]) -> None:
+    """Log what a model call used: only numbers, as the rest can be private. If it can't be read, nothing is logged."""
+    try:
+        used = {"prompt_characters": len(prompt), **read_usage()}
+        print(f"{call} used: " + ", ".join(f"{name} {used[name]:,}" for name in USAGE_FIELDS if name in used))
+    except Exception:  # noqa: BLE001 - this can't fail a review, and the error itself could hold private text.
+        pass
+
+
+def _codex_usage(codex_home: Path) -> dict[str, Any]:
+    """The tokens of a Codex review. It doesn't report them, so they come from its session file, as running totals."""
+    lines = [line for file in codex_home.glob("sessions/**/*.jsonl") for line in file.read_text(encoding="utf-8").splitlines()]
+    counts = [event["info"] for line in lines if (event := json.loads(line)["payload"]).get("type") == "token_count"]
+    return max((count["total_token_usage"] for count in counts if count), key=lambda total: total["input_tokens"])
 
 
 # Claude's impact threshold when it re-checks a finding people replied to. Its reviews don't get it (see _run_claude).
@@ -2645,6 +2679,7 @@ def _run_codex(
             timeout=timeout_s,
         )
         raw_out = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
+        _log_usage("Codex review", custom_prompt, lambda: _codex_usage(codex_home))
     if proc.returncode != 0:
         detail = (proc.stderr or raw_out or proc.stdout or "").strip()[-800:]
         raise RuntimeError(f"codex exited with code {proc.returncode}: {detail}")
@@ -2666,8 +2701,7 @@ def _run_claude_thread_check(
     cmd = [
         "claude",
         "--bare",
-        "-p",
-        prompt,
+        "-p",  # The prompt goes on stdin, since Linux caps one argument at 128 KiB.
         "--model",
         model,
         "--effort",
@@ -2686,7 +2720,9 @@ def _run_claude_thread_check(
     ]
     with tempfile.TemporaryDirectory(prefix="claude-home-") as tmp_home:
         env = _claude_env(tmp_home, gateway_url, api_key)
-        proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True, timeout=timeout_s)
+        proc = subprocess.run(
+            cmd, cwd=str(checkout), env=env, input=prompt, capture_output=True, text=True, timeout=timeout_s
+        )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-800:]
         raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")
@@ -2696,6 +2732,7 @@ def _run_claude_thread_check(
         raise ReviewParseError(f"Claude JSON envelope could not be decoded: {exc}") from exc
     if not isinstance(envelope, dict) or envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
         raise ReviewParseError(f"Claude did not complete the re-check: {str(envelope)[:300]}")
+    _log_usage("Claude check", prompt, lambda: {**envelope["usage"], "total_cost_usd": envelope["total_cost_usd"]})
     return _extract_json_object(str(envelope.get("result") or ""), required_key)
 
 
@@ -2712,6 +2749,7 @@ def _run_codex_thread_check(
         cmd = [
             "codex",
             "exec",
+            "--ephemeral",
             *_codex_common_args(model=model, effort=effort, gateway_url=gateway_url),
             "--output-schema",
             str(schema_file),

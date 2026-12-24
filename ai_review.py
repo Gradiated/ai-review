@@ -121,7 +121,8 @@ CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what 
 # blank line, which can both belong to the sentence before them ("I won't do either of these:").
 SENTENCE_END_RE = re.compile(r"(?<![.…\d])(?<!\b\w)[.!?][\"'’”)\]*_`]*(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n)")
 QUOTED_LINE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)  # Text a post quotes, which isn't its author's.
-# Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
+# Phrases that read like a decision about an issue. build_review_context uses them, and those of ACCEPTANCE_RE, to choose
+# what to keep.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing|able)?|risks?|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
     r"by design|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|trade-?offs?|defer(?:red)?|"
@@ -787,8 +788,9 @@ def _strip_review_command(body: str, app_slug: str) -> str:
 def _loses_words(body: str, app_slug: str) -> bool:
     """Whether _strip_review_command drops more than the app's name and a command at the start, as in "not before a rereview"."""
     text = re.sub(rf"@{re.escape(app_slug)}\b", " ", body, flags=re.IGNORECASE)
-    text = re.sub(r"\A(?:\s|/(?:re-?)?review\b|(?:--)?force\b|re-?review\b)+", "", text, flags=re.IGNORECASE)
-    return _plain_words(text) != _plain_words(_strip_review_command(body, app_slug))
+    after_command = re.sub(r"\A(?:\s|/(?:re-?)?review\b|(?:(?:--)?force|re-?review)(?=\s|\Z))+", "", text, flags=re.IGNORECASE)
+    # `text` itself when there's no command, so its first word isn't dropped even if it looks like one ("Force unwrap").
+    return _plain_words(_strip_review_command(body, app_slug)) not in (_plain_words(text), _plain_words(after_command))
 
 
 def _limit_post(text: str, limit: int) -> dict[str, Any]:
@@ -855,7 +857,7 @@ def _json_size(obj: Any) -> int:
 
 def _is_decision(post: dict[str, str]) -> bool:
     """Whether a post reads like a decision by someone who can make one."""
-    return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]))
+    return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]) or ACCEPTANCE_RE.search(post["body"]))
 
 
 def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
@@ -875,11 +877,12 @@ def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
     """A context item with its posts shortened by _cut_post, and a finding's text cut to `cut` characters.
 
+    A comment by someone who can make decisions stays as it is: any part of it could take back an earlier one's decision.
     Where a re-check has recorded an acceptance, the posts stay as they are: it stands whatever its words, so
     _cut_post can't tell which post holds it.
     """
     if "role" in item:
-        return _cut_post(item, cut)
+        return item if _can_decide(item["role"]) else _cut_post(item, cut)
     key = "replies" if "replies" in item else "comments"
     short = {**item, key: [post if item.get("accepted") else _cut_post(post, cut) for post in item[key]]}
     if "body" in item:
@@ -907,9 +910,10 @@ def build_review_context(
     Human posts are kept only from the PR author and repository owners/members/collaborators.
     The result is size-capped so it can be passed between jobs. The description comes first,
     then uncleared P0/P1 findings, answered or not, since a reviewer can't re-check one it isn't
-    shown, then decisions (accepted risk, won't fix, follow-up...), then other answered findings,
-    the newest of each first. If these don't fit, nothing else is shown, and they are shortened (see
-    CONTEXT_CUTS), except for posts that hold a decision, before any is left out. Otherwise other comments and threads, then unanswered
+    shown, then decisions (accepted risk, won't fix, follow-up...) and every comment by someone who
+    can make them, then other answered findings, the newest of each first. If these don't fit, nothing
+    else is shown, and they are shortened (see CONTEXT_CUTS), except for those comments and for replies
+    that hold a decision, before any is left out. Otherwise other comments and threads, then unanswered
     advisory findings, fill the space that's left.
     """
     app_slug = _bare_login(app_login)
@@ -1045,7 +1049,9 @@ def build_review_context(
             dated_comments.append((rev.get("submitted_at") or "", post))
     dated_comments.sort(key=lambda item: item[0])
     for posted_at, post in dated_comments:
-        add("comment", post_tier([post]), posted_at, post)
+        # A later comment can take a decision back, in any words. Among these the oldest are left out first, so no
+        # comment is shown without every later one by someone who can decide.
+        add("comment", 2 if _can_decide(post["role"]) else 4, posted_at, post)
 
     description = None
     description_text = re.sub(r"<!--.*?-->", "", pr_description or "", flags=re.DOTALL)  # Template hints.

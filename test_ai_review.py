@@ -1632,9 +1632,10 @@ class ReviewContextTests(unittest.TestCase):
 
     def test_context_fits_the_env_var_that_passes_it_between_jobs(self):
         # The marks don't count towards the first limit, and with this many tiny posts they'd put it over 128 KiB.
-        for text in ("👍", "Won't fix."):  # Left out first, and kept longest.
+        # Left out first, as the PR's author can't make decisions here, and kept longest.
+        for text, login, association in (("👍", "joshsny", "NONE"), ("Won't fix.", "alice", "MEMBER")):
             comments = [
-                {"id": 5000000000 + i, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": f"2026-12-01T{i:06}"}
+                {"id": 5000000000 + i, "user": {"login": login, "type": "User"}, "author_association": association, "body": text, "created_at": f"2026-12-01T{i:06}"}
                 for i in range(1800)
             ]
             with self.subTest(text):

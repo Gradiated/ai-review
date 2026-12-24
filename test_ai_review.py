@@ -1368,7 +1368,7 @@ class ReviewContextTests(unittest.TestCase):
 
         self.assertEqual(
             context["description"],
-            {"author": "joshsny", "role": "PR author, outside contributor", "body": "Adds retries.\n\nKnown limitation: no jitter yet (follow-up)."},
+            {"author": "joshsny", "role": "PR author, outside contributor", "body": "Adds retries.\n\nKnown limitation: no jitter yet (follow-up).", "cut": True},
         )
         self.assertEqual(
             [(f["reviewer"], f["severity"], f["title"]) for f in context["findings"]],
@@ -3620,6 +3620,21 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         # Over the length limit it can't, so the code refuses it.
         for body, gate in ((holds, "success"), (f"{holds} {filler * 2}", "failure")):
             self.assertEqual(self._push(self._fixture([("alice", "User", "MEMBER", body)]), [accepts])["gate"], gate)
+
+    def test_post_that_is_shown_without_some_of_its_words_settles_nothing(self):
+        for name, item, by, fixture, gate in (
+            ("a description", "D", "joshsny", self._fixture(body="Accepting this risk."), "success"),
+            ("a description with a hidden comment", "D", "joshsny", self._fixture(body="Accepting this risk. <!-- Not yet: ask Sam. -->"), "failure"),
+            ("a description that shows the marks", "D", "joshsny", self._fixture(body="Accepting this risk, `<!--` once Sam agrees, `-->` not before."), "failure"),
+            ("a command", "C1", "alice", self._fixture(comments=[("alice", "MEMBER", "@gradiated-review accepting this risk")]), "success"),
+            ("a command with force", "C1", "alice", self._fixture(comments=[("alice", "MEMBER", "/review --force\n\nAccepting this risk.")]), "success"),
+            ("a mention at the end", "C1", "alice", self._fixture(comments=[("alice", "MEMBER", "Accepting this risk @gradiated-review")]), "success"),
+            ("a command at the end", "C1", "alice", self._fixture(comments=[("alice", "MEMBER", "Accepting this risk after a rereview @gradiated-review")]), "failure"),
+            ("a command, and its word inside", "C1", "alice", self._fixture(comments=[("alice", "MEMBER", "@gradiated-review accepting this risk after a rereview")]), "failure"),
+        ):
+            with self.subTest(name):
+                answers = {"findings": [self._answer(f"F{i}", item, by=by) for i in (1, 2)]}
+                self.assertEqual(self._push(fixture, [answers])["gate"], gate)
 
     def test_thread_people_started_settles_nothing_unless_all_of_it_is_shown(self):
         def thread(kind: str, replies: int = 0, **first) -> dict:

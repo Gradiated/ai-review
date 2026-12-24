@@ -777,8 +777,19 @@ def _strip_review_command(body: str, app_slug: str) -> str:
     return text if re.search(r"\w", text) else ""
 
 
+def _loses_words(body: str, app_slug: str) -> bool:
+    """Whether _strip_review_command drops more than the app's name and a command at the start, as in "not before a rereview"."""
+    text = re.sub(rf"@{re.escape(app_slug)}\b", " ", body, flags=re.IGNORECASE)
+    text = re.sub(r"\A(?:\s|/(?:re-?)?review\b|(?:--)?force\b|re-?review\b)+", "", text, flags=re.IGNORECASE)
+    return _plain_words(text) != _plain_words(_strip_review_command(body, app_slug))
+
+
 def _limit_post(text: str, limit: int) -> dict[str, Any]:
-    """The first `limit` characters of a post, marked `cut` if there's more. A cut post can't settle a finding (see _wrote)."""
+    """The first `limit` characters of a post, marked `cut` if there's more. A cut post can't settle a finding (see _wrote).
+
+    Everything else that leaves out some of a person's words marks the post too: _cut_post, and build_review_context
+    where it drops a review command or a hidden comment.
+    """
     return {"body": text} if len(text) <= limit else {"body": _truncate(text, limit), "cut": True}
 
 
@@ -998,6 +1009,8 @@ def build_review_context(
             post_id=c.get("id"),
         )
         if post:
+            if _loses_words(c.get("body") or "", app_slug):
+                post["cut"] = True
             dated_comments.append((c.get("created_at") or "", post))
     for rev in reviews_raw:
         user = rev.get("user") or {}
@@ -1025,6 +1038,8 @@ def build_review_context(
             role = "PR author, bot"  # Shown, but it can't make decisions, even in a private repository.
         if role:
             description = {"author": pr_author, "role": role, **_limit_post(description_text.strip(), CONTEXT_DESCRIPTION_MAX_CHARS)}
+            if description_text != pr_description:
+                description["cut"] = True  # The hidden comment could hold an acceptance back ("not yet: ask Sam").
 
     if not candidates and not description:
         return None

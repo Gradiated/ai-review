@@ -3404,7 +3404,7 @@ def _unthreaded_entry(finding: dict[str, Any], pr_url: str) -> str:
         link = f"[{how['by']} accepted it]({pr_url}{'#' if how['anchor'] else ''}{how['anchor']})"
     else:
         thread = finding["open_thread"]
-        link = f"[{thread['reviewer']}'s open thread]({pr_url}#discussion_r{thread['id']})"
+        link = f"Raised again. It blocks until [{thread['reviewer']}'s open thread]({pr_url}#discussion_r{thread['id']}) is answered."
     location = f"{finding['file']}:{finding['line']}" if finding.get("line") else finding.get("file")
     title = f"**{finding['severity']}: {finding['title'].strip()}**" + (f" (`{location}`)" if location else "")
     return f"{title}\n{link}\n\n<details><summary>The finding</summary>\n\n{finding['body'].strip()}\n\n</details>"
@@ -3518,7 +3518,7 @@ def build_review_submission(
                 rendered = [format_finding_markdown(reviewer, f, include_location=True) for f in listed]
                 parts.append(heading + "\n\n" + "\n\n---\n\n".join(rendered))
         if repeats:
-            intro = "These repeat earlier findings whose threads are still open, so they open no new thread. They block merging until that thread is answered, once for both."
+            intro = "These repeat earlier findings whose threads are still open, so they open no new thread. One answer in that thread covers both."
             parts.append("\n\n".join([OPEN_FINDINGS_HEADING, intro, *(_unthreaded_entry(f, pr_url) for f in repeats)]))
         if settled:
             intro = "People already accepted these on this pull request, so they open no thread and don't block merging."
@@ -3707,10 +3707,12 @@ def evaluate_pr_state(
     # That's the review it belongs to if it's a file-level thread, which is posted on its own, and any that found the same
     # problem while the thread was open. An answer in the thread clears it for all of them.
     listed_by: dict[Any, set[Any]] = {}
+    commit_reviewed: dict[Any, str] = {}
     for rev in reviews:
         if rev.get("login") != app_login:
             continue
         marker = parse_review_marker(rev.get("body") or "")
+        commit_reviewed[rev.get("id")] = (marker or {}).get("commit") or ""
         for comment_id in (marker or {}).get("threads") or []:
             if isinstance(comment_id, int) and not isinstance(comment_id, bool):
                 listed_by.setdefault(comment_id, set()).add(rev.get("id"))
@@ -3738,7 +3740,8 @@ def evaluate_pr_state(
     #    stale one from an overlapping run can't override it. One that recorded an acceptance
     #    beats them all; or
     # 2. Its review thread was resolved by a trusted person (collaborator / private-repo member).
-    # A re-check is a reply, or a marker on the finding itself when it answered without one.
+    # A re-check is a reply, or a marker on the finding itself when it answered without one. For a review that found the
+    # problem again on a newer commit than the re-check read, only one that recorded an acceptance counts.
     latest_recheck: dict[Any, dict[str, Any]] = {}
     recheck_order: dict[Any, tuple[int, int]] = {}
     for c in inline_comments:
@@ -3749,17 +3752,26 @@ def evaluate_pr_state(
             if order and target is not None and order >= recheck_order.get(target, (0, 0)):
                 latest_recheck[target] = recheck
                 recheck_order[target] = order
+
+    def clears(c: dict[str, Any], rid: Any) -> bool:
+        if c["id"] in resolved_ids:
+            return True
+        recheck, commit = latest_recheck.get(c["id"]), commit_reviewed.get(rid, "")
+        if not _recheck_clears(recheck):
+            return False
+        return bool(recheck.get("accepted")) or c.get("commit") == commit or idx(str(recheck.get("commit"))) <= idx(commit)
+
     cleared_by_review: dict[Any, int] = {}
-    cleared_ids: set[Any] = set()
+    cleared: set[tuple[Any, Any]] = set()  # (comment, review)
     for c in inline_comments:
         if c.get("reply") is not None or c.get("login") != app_login or c.get("id") is None:
             continue
         if not BLOCKING_BADGE_RE.search(c.get("body") or ""):
             continue
-        if _recheck_clears(latest_recheck.get(c["id"])) or c["id"] in resolved_ids:
-            for rid in owners(c):
+        for rid in owners(c):
+            if clears(c, rid):
                 cleared_by_review[rid] = cleared_by_review.get(rid, 0) + 1
-            cleared_ids.add(c["id"])
+                cleared.add((c["id"], rid))
 
     def outstanding(review: dict[str, Any]) -> list[str]:
         """The blocking findings of `review` nothing has cleared, linked, for the gate comment."""
@@ -3767,7 +3779,7 @@ def evaluate_pr_state(
         for c in inline_comments:
             if c.get("reply") is not None or c.get("login") != app_login or review.get("id") not in owners(c):
                 continue
-            if c.get("id") in cleared_ids or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
+            if (c.get("id"), review.get("id")) in cleared or not BLOCKING_BADGE_RE.search(c.get("body") or ""):
                 continue
             parsed = parse_rendered_finding(c.get("body") or "", with_location=False)
             if parsed:
@@ -3806,8 +3818,8 @@ def evaluate_pr_state(
         status = marker.get("status")
         marker_blocking = int(marker.get("blocking_count") or 0)
         inline_blocking = inline_blocking_by_review.get(rev.get("id"), 0)
-        cleared = cleared_by_review.get(rev.get("id"), 0)
-        effective_blocking = max(0, max(marker_blocking, inline_blocking) - cleared)
+        cleared_count = cleared_by_review.get(rev.get("id"), 0)
+        effective_blocking = max(0, max(marker_blocking, inline_blocking) - cleared_count)
 
         if commit == head_sha:
             latest_head_status[reviewer] = status
@@ -3816,7 +3828,7 @@ def evaluate_pr_state(
         if status == "completed" and effective_blocking == 0 and commit in commit_index:
             prev = passing[reviewer]
             if prev is None or key > prev[0]:
-                passing[reviewer] = (key, commit, str(marker.get("model") or ""), cleared > 0)
+                passing[reviewer] = (key, commit, str(marker.get("model") or ""), cleared_count > 0)
         elif effective_blocking > 0:
             prev_blk = blocking[reviewer]
             if prev_blk is None or key > prev_blk[0]:

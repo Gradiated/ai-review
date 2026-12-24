@@ -3390,9 +3390,10 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
 
         `meanwhile` is a comment by the app that lands between prepare and the gate: its id, the finding it replies to and its body.
         `during` is what changes in the fixture while the review runs. Codex reviews the new head without a finding, unless
-        `codex_passes` is off. Returns the review's body and marker, its
+        `codex_passes` is off. Returns the new head, the review's body and marker, its
         threads, the findings whose replies the same job re-checks, the gate's state and comment, how many second calls ran and
-        how many waits, and `gate_after`, which gives the gate's state once the app has also posted a comment like `meanwhile`.
+        how many waits, and `gate_after`, which gives the gate's state once the app has also posted a comment like `meanwhile` or
+        the fixture has changed.
         """
         with tempfile.TemporaryDirectory() as tmp:
             base, head = two_commit_repo(Path(tmp) / "repo")
@@ -3429,9 +3430,9 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             *([make_marker_review(review_id=3, reviewer="codex", commit=head)] if codex_passes else []),
         ]
 
-        def evaluate_gate(comment: dict | None) -> list[dict]:
+        def evaluate_gate(comment: dict | None, **changes) -> list[dict]:
             replies = [{"id": comment["id"], "user": {"login": APP_BOT, "type": "Bot"}, "in_reply_to_id": comment["reply"], "body": comment["body"]}] if comment else []
-            return self._run_cmd(["evaluate-gate"], {**fixture, "reviews": reviews, "comments": [*fixture["comments"], *posted, *replies]})[1]
+            return self._run_cmd(["evaluate-gate"], {**fixture, "reviews": reviews, "comments": [*fixture["comments"], *posted, *replies], **changes})[1]
 
         gate = evaluate_gate(meanwhile)
         return {
@@ -3441,7 +3442,8 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             "rechecks": [item["finding_id"] for item in json.loads(out["claude_threads"] or "[]")],
             "gate": gate[0]["state"],
             "gate_comment": gate[1]["body"],
-            "gate_after": lambda comment: evaluate_gate(comment)[0]["state"],
+            "gate_after": lambda comment, **changes: evaluate_gate(comment, **changes)[0]["state"],
+            "head": head,
             "calls": second_call.call_count,
             "waits": time.sleep.call_count,
         }
@@ -3689,7 +3691,8 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 self.assertIn("  - P1 [Null deref](https://pr#discussion_r1000)", result["gate_comment"])
                 self.assertIn("(1 blocking P0/P1, 0 non-blocking P2/P3/P4).", result["body"])
                 self.assertIn("Already settled: none. Already in an open thread: 1._", result["body"])
-                self.assertIn(f"[{ai_review.REVIEWER_LABELS[reviewer]}'s open thread](https://github.com/Gradiated/gradiated/pull/42#discussion_r1000)", result["body"])
+                link = f"[{ai_review.REVIEWER_LABELS[reviewer]}'s open thread](https://github.com/Gradiated/gradiated/pull/42#discussion_r1000)"
+                self.assertIn(f"Raised again. It blocks until {link} is answered.", result["body"])
                 self.assertIn(f"**P0: {again['title']}** (`app.py:30`)", result["body"])
                 self.assertIn(again["body"], result["body"])
                 self.assertEqual(ai_review.parse_review_body_findings(result["body"]), [])
@@ -3758,23 +3761,50 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             threads = [{**t, "comments": {"nodes": [{**t["comments"]["nodes"][0], "databaseId": i}, *t["comments"]["nodes"][1:]]}} for i, t in enumerate(threads)]
             self.assertEqual(ai_review.open_finding_threads(threads, APP), {0, 1})  # A reply alone clears nothing.
 
-    def test_open_thread_blocks_again_once_a_review_after_a_clean_one_lists_it(self):
-        body = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
-        marker = ai_review.make_review_marker(reviewer="claude", commit=HEAD, model="m", status="completed", blocking_count=1, finding_count=1, threads=[1000])
-        reviews = [
-            {**make_marker_review(review_id=i, reviewer="claude", commit=commit, blocking_count=count), "login": APP_BOT}
-            for i, commit, count in ((1, OLD, 1), (2, MID, 0), (3, HEAD, 1))
+    def test_open_thread_a_clean_review_cleared_blocks_again_when_its_problem_is_raised_again(self):
+        fixture = self._fixture()
+        fixture["comments"][0]["original_commit_id"] = OLD
+        fixture["reviews"] = [
+            make_marker_review(review_id=i, reviewer=reviewer, commit=commit, blocking_count=count)
+            for i, reviewer, commit, count in ((1, "claude", OLD, 1), (4, "claude", MID, 0), (5, "codex", MID, 0))
         ]
-        reviews[2]["body"] = f"Found again.\n\n{marker}"
+        _, before = self._run_cmd(["evaluate-gate"], {**fixture, "head": MID, "commits": [OLD, MID]})
+        self.assertEqual([w.get("state") or w["event"] for w in before], ["success", "APPROVE"])
+        answers = {"findings": [self._answer("F1", "", "none", "", "", open_thread="T1")]}
+        result = self._push(fixture, [answers], self.AGAIN[:1])
+        self.assertEqual((result["threads"], result["marker"]["threads"], result["gate"]), ([], [1000], "failure"))
+        self.assertIn("  - P1 [Null deref](https://pr#discussion_r1000)", result["gate_comment"])
+        accepted = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "alice accepted it.", "seen": 8000, "accepted": True}
+        reply = ai_review.format_thread_reply(reviewer="claude", model="m", commit=HEAD, check=accepted)
+        self.assertEqual(result["gate_after"]({"id": 8001, "reply": 1000, "body": reply}), "success")
+        for role, gate in (("write", "success"), ("read", "failure")):  # Only a person who can decide clears it by resolving the thread.
+            resolved = [{**fixture["threads"][0], "isResolved": True, "resolvedBy": {"login": "sam"}}]
+            self.assertEqual(result["gate_after"](None, threads=resolved, roles={"sam": role}), gate)
 
-        def passes(shown: int, resolved=()) -> bool:
-            state = ai_review.evaluate_pr_state(
-                commits_newest_first=[HEAD, MID, OLD], head_sha=HEAD, app_login=APP_BOT, reviews=reviews[:shown], job_results={},
-                inline_comments=[{"id": 1000, "review": 1, "login": APP_BOT, "reply": None, "commit": OLD, "body": body}], resolved_comment_ids=set(resolved),
-            )
-            return state["fix_reviewed"]["claude"]
+    def test_re_check_of_older_code_does_not_clear_a_finding_raised_again(self):
+        """Whichever finishes first. One of the code just reviewed does clear it."""
+        def recheck(commit: str, **outcome) -> str:
+            check = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "load() exits first.", "seen": 1001, **outcome}
+            return ai_review.format_thread_reply(reviewer="claude", model="m", commit=commit, check=check)
 
-        self.assertEqual((passes(1), passes(2), passes(3), passes(3, resolved=[1000])), (False, True, False, True))
+        explains = ("alice", "User", "MEMBER", "cfg is never None.")
+        answers = {"findings": [self._answer("F1", "", "none", "", "", open_thread="T1")]}
+        # The reply lands while the review runs. Its re-check was started before the push, on MID.
+        with self.subTest("re-check first"):
+            during = {"threads": self._fixture([explains, (APP, "Bot", "NONE", recheck(MID))])["threads"]}
+            result = self._push(self._fixture(), [answers], self.AGAIN[:1], during=during, meanwhile={"id": 1002, "reply": 1000, "body": recheck(MID)})
+            self.assertEqual((len(result["threads"]), result["marker"].get("threads"), result["gate"]), (1, None, "failure"))
+        with self.subTest("review first"):
+            during = {"threads": self._fixture([explains])["threads"]}
+            result = self._push(self._fixture(), [answers], self.AGAIN[:1], during=during, meanwhile={"id": 8001, "reply": 1000, "body": recheck(MID)})
+            self.assertEqual((result["threads"], result["marker"]["threads"], result["gate"]), ([], [1000], "failure"))
+            self.assertIn("  - P1 [Null deref](https://pr#discussion_r1000)", result["gate_comment"])
+            for body, gate in (
+                (recheck(MID, severity="P2", verdict="keep"), "failure"),
+                (recheck(MID, accepted=True), "success"),
+                (recheck(result["head"]), "success"),
+            ):
+                self.assertEqual(result["gate_after"]({"id": 8001, "reply": 1000, "body": body}), gate)
 
     def test_every_finding_posts_and_blocks_as_before_when_the_second_call_fails(self):
         fixture = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])

@@ -1614,6 +1614,7 @@ class ReviewContextTests(unittest.TestCase):
         total = len(json.dumps(context, separators=(",", ":")))
         self.assertTrue(2000 < total < 4000, total)  # More than the limit with them, but never twice as much.
         self.assertGreater(ai_review._context_size(context) + ai_review._context_size(context["comments"][0]) + 1, 2000 - 16)
+        self.assertEqual(ai_review._context_size({"title": "Race", "accepted": True}), ai_review._context_size({"title": "Race"}))
 
     def test_shortened_replies_keep_only_their_authors_own_decisions(self):
         long = " ".join(["Filler."] * 90)
@@ -3385,26 +3386,73 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 self.assertEqual((result["marker"]["blocking_count"], len(result["threads"])), (2, 2))
                 self._assert_posts_as(unchecked, result)
 
-    def test_description_settles_a_finding_only_where_it_says_that_is_a_decision(self):
+    def test_quoted_sentence_must_use_the_words_of_an_acceptance(self):
         does = "A missing config is read as empty"
-        for name, description, quote, gate in (
+        for name, text, quote, gate in (
             ("says what the change does", f"Adds retries. {does}. The API accepts both.", does, "failure"),
-            ("another sentence says it's a decision", f"No jitter, by design. {does}. Tests are out of scope.", does, "failure"),
-            ("another list item does", f"Notes:\n- No jitter, by design\n- {does}\n- Tests are out of scope", does, "failure"),
-            ("the quote runs into one that does", f"{does}. No jitter, by design.", f"{does}. No jitter", "success"),
-            ("the sentence does", f"Adds retries. {does}, which is a deliberate trade-off. More later.", does, "success"),
-            ("the sentence does, on two lines", "Adds retries. We accept that a\nmissing config is read as empty.", "missing config is read as empty", "failure"),
-            ("both lines are quoted", "Adds retries. We accept that a\nmissing config is read as empty.", "We accept that a missing config is read as empty", "success"),
-            ("it's out of scope", "Handling a missing config is out of scope.", "Handling a missing config is out of scope", "success"),
+            ("accepts in other words", f"Let's skip this one. {does}.", "Let's skip this one", "failure"),
+            ("accepts something else in the next sentence", f"No jitter, by design. {does}. Tests are out of scope.", does, "failure"),
+            ("accepts something else in the next list item", f"Notes:\n- No jitter, by design\n- {does}\n- Tests are out of scope", does, "failure"),
+            ("accepts it", f"Adds retries. {does}, which is a deliberate trade-off. More later.", does, "success"),
+            ("accepts it, on two lines", "Adds retries. We accept that a\nmissing config is read as empty.", "missing config is read as empty", "success"),
+        ):
+            for where, item, by, fixture in (
+                ("the description", "D", "joshsny", self._fixture(body=text, author_association="MEMBER")),
+                ("a comment", "C1", "alice", self._fixture(comments=[("alice", "MEMBER", text)])),
+                ("a reply", "T1", "alice", self._fixture([("alice", "User", "MEMBER", text)])),
+            ):
+                with self.subTest(name, where=where):
+                    answers = {"findings": [self._answer(f"F{i}", item, quote=quote, by=by) for i in (1, 2)]}
+                    result = self._push(fixture, [answers])
+                    self.assertEqual((result["calls"], result["gate"]), (1, gate))
+                    self.assertEqual(f"[{by} accepted it](" in result["body"], gate == "success")
+
+    def test_acceptance_a_re_check_recorded_stands_whatever_its_words(self):
+        def recheck(**outcome) -> tuple:
+            check = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "OK.", "seen": 1001, **outcome}
+            return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="claude", model="m", commit=MID, check=check))
+
+        skips = ("alice", "User", "MEMBER", "Let's skip this one.")
+        answers = {"findings": [self._answer(f"F{i}", quote="Let's skip this one") for i in (1, 2)]}
+        for name, replies, gate in (
+            ("recorded", [skips, recheck(accepted=True)], "success"),
+            ("recorded, and an objection since", [skips, recheck(accepted=True), ("sam", "User", "MEMBER", "Are we sure?"), recheck(verdict="keep", seen=1003)], "success"),
+            ("withdrawn for another reason", [skips, recheck()], "failure"),
         ):
             with self.subTest(name):
-                answers = {"findings": [self._answer(f"F{i}", "D", quote=quote, by="joshsny") for i in (1, 2)]}
-                result = self._push(self._fixture(body=description, author_association="MEMBER"), [answers])
-                self.assertEqual((result["calls"], result["gate"]), (1, gate))
-                self.assertEqual("[joshsny accepted it](https://github.com/Gradiated/gradiated/pull/42)" in result["body"], gate == "success")
-        # In a reply or a comment, someone is answering the problem, so the model's reading of it is enough.
-        answers = {"findings": [self._answer(f"F{i}", "C1", quote=does) for i in (1, 2)]}
-        self.assertEqual(self._push(self._fixture(comments=[("alice", "MEMBER", f"Yes: {does}, and it stays that way.")]), [answers])["gate"], "success")
+                self.assertEqual(self._push(self._fixture(replies), [answers])["gate"], gate)
+        # Only by someone who can decide, all the same.
+        answers = {"findings": [self._answer(f"F{i}", quote="Let's skip this one", by="someone") for i in (1, 2)]}
+        fixture = self._fixture([("someone", "User", "NONE", "Let's skip this one."), skips, recheck(accepted=True)], roles={"someone": "read"})
+        self.assertEqual(self._push(fixture, [answers])["gate"], "failure")
+
+    def test_words_of_an_acceptance(self):
+        # The examples the README gives people.
+        [examples] = re.findall(r"The sentence must use words that say so: (.*?)\. ", (ROOT / "README.md").read_text())
+        examples = re.findall(r'"([^"]+)"', examples)
+        self.assertGreater(len(examples), 5)
+        for text in (
+            *examples, *(example.capitalize() + "." for example in examples), ai_review.HOW_TO_ACCEPT.split('"')[1],
+            "Won’t fix, thanks.", "We're not fixing this.", "No, this is by design.", "Not a bug, by design.", "Accepted; it doesn't affect anyone.",
+            "This can't happen in production, so we're accepting this risk.", "Out of scope: the proxy doesn't send those.", "I'll do it in a separate PR.",
+        ):
+            self.assertTrue(ai_review._accepts(text), text)
+        turned_down = (
+            "This is not accepted.", "We can't leave this as is.", "I can’t leave it as is.", "This isn't out of scope.", "We're not accepting this risk.",
+            "This was never by design.", "Nobody decided that.", "It's no longer out of scope.", "There's no trade-off here.", "Fix it instead of leaving it as is.",
+            "We can't\njust leave\nthis as is.", "Accepting this risk is not something I'd do.", "Accepting this risk isn't OK.", "Leaving this as is is wrong.",
+            "Is this out of scope?", "The API accepts both.", "This risks data loss.",
+        )
+        notes = "Notes. " * 60
+        for text in turned_down:
+            self.assertFalse(ai_review._accepts(text), text)
+            # The same where a long reply is shortened, whichever of its words the model quotes.
+            post = ai_review._cut_post({"role": "member", "body": f"{notes}{text}\n\n{notes}"}, 200)
+            words = ai_review._plain_words(text).split()
+            for start in range(len(words)):
+                self.assertFalse(ai_review._quotes_acceptance(post, " ".join(words[start:])), (text, words[start:]))
+        kept = ai_review._cut_post({"role": "member", "body": f"{notes}We are accepting this risk.\n\n{notes}"}, 200)
+        self.assertTrue(ai_review._quotes_acceptance(kept, "accepting this risk"))
 
     def test_finding_the_second_call_does_not_settle_posts_and_blocks_as_before(self):
         fixture = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])

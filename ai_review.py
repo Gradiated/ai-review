@@ -106,7 +106,7 @@ CONTEXT_TAG_RE = re.compile(r"<(/?)(prior_review_context|finding_thread|new_find
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 WRITE_ROLES = ("admin", "maintain", "write")  # Repository roles that can request reviews and make decisions.
 CONTEXT_VERSION = 2
-CONTEXT_MAX_CHARS = 48000  # Without the posts' anchors. Passed between jobs via an env var (Linux caps one at 128 KiB).
+CONTEXT_MAX_CHARS = 48000  # See _context_size. Passed between jobs via an env var (Linux caps one at 128 KiB).
 CONTEXT_FIELD_MAX_CHARS = 1200  # AI finding bodies.
 CONTEXT_HUMAN_MAX_CHARS = 2000  # Each human comment or reply.
 CONTEXT_DESCRIPTION_MAX_CHARS = 4000
@@ -127,13 +127,23 @@ DECISION_RE = re.compile(
     r"separate PR|later PR|tracked|ticket|ignor(?:e|ing) (?:this|it)|leav(?:e|ing)(?: this| it)? as[- ]is)\b",
     re.IGNORECASE,
 )
-# What a sentence in the PR description must say to accept a problem. Stricter than DECISION_RE, because a description
-# mostly says what the change does, and "accepts", "risks" or "tracked" can be part of that.
-STATED_DECISION_RE = re.compile(
-    r"\b(?:accept(?:ed|ing)|(?:we|I) accept|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
-    r"deliberate(?:ly)?|on purpose|by design|by decision|decided|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|"
-    r"trade-?offs?|defer(?:red|ring)?|separate PR|later PR|le(?:ft|ave|aving)(?: this| it)? as[- ]is)\b",
+# The words that make a sentence an acceptance when Claude's findings are checked against the discussion. The README
+# gives people examples, so keep the two in step. Stricter than DECISION_RE: ordinary text about code also uses words
+# such as "accepts", "risks" or "tracked".
+ACCEPTANCE_RE = re.compile(
+    r"\b(?:accept(?:ed|ing)|(?:we|I) accept|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|not fixing|"
+    r"ignor(?:e|ing) (?:this|it)|le(?:ft|ave|aving)(?: this| it)? as[- ]is|out of scope|by design|by decision|decided|"
+    r"intentional(?:ly)?|deliberate(?:ly)?|on purpose|trade-?offs?|known (?:issue|limitation)s?|defer(?:red|ring)?|"
+    r"follow[- ]?ups?|separate PR|later PR)\b",
     re.IGNORECASE,
+)
+# What turns those words down in the same clause: before them ("can't leave this as is") or after ("accepting this isn't OK").
+CLAUSE_START_RE = re.compile(r"[,;:()–—]|\s-\s|\b(?:so|but|because|since)\b", re.IGNORECASE)
+REFUSED_BEFORE_RE = re.compile(
+    r"\b(?:not|cannot|never|nobody|no one|without|rather than|instead of)\b|n['’]t\b|\bno(?:\s+\w+){0,2}\s*\Z", re.IGNORECASE
+)
+REFUSED_AFTER_RE = re.compile(
+    r"(?:\s+\w+){0,4}\s+(?:is|are|was|would be)(?:n['’]t|\s+(?:not|never|no|wrong|unacceptable|out of the question))\b", re.IGNORECASE
 )
 # Thread re-checks: when someone replies on a finding, the reviewer that raised it re-checks
 # just that finding and answers in the thread. The answer ends with this marker.
@@ -840,12 +850,12 @@ def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] |
 
 
 def _context_size(obj: Any) -> int:
-    """An item's length in the review context, without its posts' anchors.
+    """An item's length in the review context, without its posts' anchors and whether it was accepted.
 
-    Only the check of Claude's findings uses those, so they don't cost Codex any of the discussion. They're shorter
-    than the rest of the shortest post, so they can't double the context.
+    Only the check of Claude's findings uses those, so they don't cost Codex any of the discussion. An anchor is
+    shorter than the rest of the shortest post, so they can't double the context.
     """
-    return len(re.sub(r',"anchor":"[^"]*"', "", json.dumps(obj, separators=(",", ":"))))
+    return len(re.sub(r',"(?:anchor":"[^"]*"|accepted":true)', "", json.dumps(obj, separators=(",", ":"))))
 
 
 def _is_decision(post: dict[str, str]) -> bool:
@@ -968,6 +978,7 @@ def build_review_context(
                     **state,
                     "body": _truncate(parsed["body"]),
                     "replies": replies[-CONTEXT_MAX_THREAD_POSTS:],
+                    **({"accepted": True} if recheck and recheck.get("accepted") else {}),  # Recorded by a re-check.
                 },
             )
             continue
@@ -1648,20 +1659,30 @@ def _wrote(post: dict[str, Any], quote: str) -> bool:
     return bool(words) and any(f" {words} " in f" {_plain_words(QUOTED_LINE_RE.sub('', part))} " for part in parts)
 
 
-def _states_decision(post: dict[str, Any], quote: str) -> bool:
-    """Whether a sentence that `quote` is from says it's a decision, and not just what the change does."""
-    text = QUOTED_LINE_RE.sub("", str(post.get("body") or "")[: post.get("whole")])
-    starts, ends = _sentence_breaks(text)
-    breaks = sorted({0, len(text), *starts, *ends, *(match.end() for match in re.finditer(r"\n", text))})  # A line can be a list item.
-    joined, stated = "", []
-    for start, end in zip(breaks, breaks[1:]):
-        if words := _plain_words(text[start:end]):
-            begin = len(joined)
-            joined += f"{words} "
-            if STATED_DECISION_RE.search(text[start:end]):
-                stated.append((begin, len(joined)))
+def _accepts(sentence: str) -> bool:
+    """Whether a sentence uses the words of an acceptance, without turning them down or asking about them."""
+    text = " ".join(sentence.split())
+    return not text.endswith("?") and any(
+        not REFUSED_BEFORE_RE.search(CLAUSE_START_RE.split(text[: match.start()])[-1]) and not REFUSED_AFTER_RE.match(text, match.end())
+        for match in ACCEPTANCE_RE.finditer(text)
+    )
+
+
+def _quotes_acceptance(post: dict[str, Any], quote: str) -> bool:
+    """Whether a sentence of the post that `quote` takes words from is an acceptance (see _accepts)."""
+    joined, accepting = "", []
+    for part in str(post.get("body") or "")[: post.get("whole")].split(CONTEXT_CUT_MARK):
+        text = QUOTED_LINE_RE.sub("", part)
+        starts, ends = _sentence_breaks(text)
+        items = [match.end() for match in re.finditer(r"\n\s*\n|\n(?=\s*(?:[-*+]|\d+[.)])\s)", text)]  # Paragraphs and list items.
+        breaks = sorted({0, len(text), *starts, *ends, *items})
+        for start, end in zip(breaks, breaks[1:]):
+            if words := _plain_words(text[start:end]):
+                if _accepts(text[start:end]):
+                    accepting.append((len(joined), len(joined) + len(words)))
+                joined += f"{words} "
     found = re.finditer(rf"(?<!\S){re.escape(_plain_words(quote))}(?!\S)", joined)
-    return any(begin < match.end() and match.start() < end for match in found for begin, end in stated)
+    return any(begin < match.end() and match.start() < end for match in found for begin, end in accepting)
 
 
 def parse_thread_verdict(data: Any, original_severity: str) -> dict[str, str]:
@@ -1836,7 +1857,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
 
     The model only finds the acceptance: the words it copied must be in the item it named, in a post
     by the person it named, who must be able to decide. Then it's final, whatever else the model says.
-    In the PR description, which says what the change does, the quoted sentence must also say it's a decision.
+    The quoted sentence must also use the words of an acceptance, since a reply or the description often just says
+    what the change does. Where a re-check has recorded the acceptance, any words will do.
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """
@@ -1854,6 +1876,7 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     if not any(f"F{i}" in by_finding for i in range(1, len(findings) + 1)):
         raise ReviewParseError("The check against the discussion named none of the findings.")
     items = discussion_posts(context)
+    recorded = {f"T{i}" for i, f in enumerate(context.get("findings") or [], 1) if f.get("accepted")}
     settled: dict[int, dict[str, Any]] = {}
     for position in range(len(findings)):
         matches = by_finding.get(f"F{position + 1}") or []
@@ -1870,8 +1893,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
             for p in items.get(item, [])
             if _can_decide(str(p.get("role") or "")) and str(p.get("author") or "").lower() == login and _wrote(p, quote)
         ]
-        if item == "D":
-            posts = [p for p in posts if _states_decision(p, quote)]
+        if item not in recorded:
+            posts = [p for p in posts if _quotes_acceptance(p, quote)]
         if posts:
             settled[position] = {"by": posts[-1]["author"], "anchor": posts[-1].get("anchor") or ""}
         else:

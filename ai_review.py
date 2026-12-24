@@ -114,8 +114,7 @@ CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
 CONTEXT_CUT_MARK = "\n…\n"  # Joins the kept parts of a shortened post.
-CONTEXT_DECISION_MARGIN = 60  # Kept on each side of words that read like a decision in a shortened post.
-# Where a sentence in a shortened post clearly ends: at a full stop, but not at "...", "17.", "1." or "e.g.", and not at a
+# Where a sentence clearly ends, or the next one starts: at a full stop, but not at "...", "17.", "1." or "e.g.", and not at a
 # line break, a blank line or a list item, which can all belong to the sentence before them ("I won't do either of these:").
 FULL_STOP = r"(?<![.…\d])(?<!\b\w)[.!?][\"'’”)\]*_`]*"
 SENTENCE_END_RE = re.compile(rf"{FULL_STOP}(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n)")
@@ -761,6 +760,37 @@ def _strip_review_command(body: str, app_slug: str) -> str:
     return text if re.search(r"\w", text) else ""
 
 
+def _sentence_breaks(text: str) -> tuple[list[int], list[int]]:
+    """Where a post can be cut between its author's sentences: where a kept part can start, and where one can end.
+
+    Never inside a line they quote, whose words would then look like theirs. A part can start right after a
+    quote if they had finished their sentence before it.
+    """
+    quotes = [match.span() for match in QUOTED_LINE_RE.finditer(text)]
+
+    def own(match: re.Match[str]) -> bool:
+        return not any(start <= match.start() < end for start, end in quotes)
+
+    starts = [0, *(match.end() for match in SENTENCE_START_RE.finditer(text) if own(match))]
+    for _, end in quotes:
+        before = QUOTED_LINE_RE.sub("", text[:end]).rstrip()
+        if not before or re.search(rf"{FULL_STOP}\Z", before):
+            starts.append(end)
+    return sorted(starts), [*(match.end() for match in SENTENCE_END_RE.finditer(text) if own(match)), len(text)]
+
+
+def _limit_post(text: str, limit: int) -> dict[str, Any]:
+    """The first `limit` characters of a post, up to the last whole sentence.
+
+    Without one, it's cut anywhere and marked `partial`: the words left out could change what the rest says, such as
+    the "not" of a refusal, so none of it counts as its author's decision (see _wrote).
+    """
+    if len(text) <= limit:
+        return {"body": text}
+    *ends, _ = _sentence_breaks(text[: limit - 2])[1]
+    return {"body": f"{text[: ends[-1]]} …"} if ends else {"body": _truncate(text, limit), "partial": True}
+
+
 def _human_post(
     *, login: str, user_type: str, association: str, pr_author: str, repo_private: bool, body: str, kind: str, post_id: Any
 ) -> dict[str, str] | None:
@@ -769,7 +799,7 @@ def _human_post(
     text = (body or "").strip()
     if not role or not text:
         return None
-    return {"author": login, "role": role, "body": _truncate(text, CONTEXT_HUMAN_MAX_CHARS), "anchor": f"{kind}{post_id}"}
+    return {"author": login, "role": role, **_limit_post(text, CONTEXT_HUMAN_MAX_CHARS), "anchor": f"{kind}{post_id}"}
 
 
 def _graphql_post(comment: dict[str, Any], pr_author: str, repo_private: bool) -> dict[str, str] | None:
@@ -814,33 +844,29 @@ def _is_decision(post: dict[str, str]) -> bool:
     return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]))
 
 
-def _cut_post(post: dict[str, str], cut: int) -> dict[str, str]:
-    """A post cut to its first `cut` characters, plus the words around each later phrase that reads like a decision.
+def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
+    """A post cut to about its first `cut` characters, plus each later sentence that reads like a decision.
 
-    Only someone who can make a decision gets those extra words. Text they quote isn't theirs, so phrases in it
-    don't count, and each kept part starts on its own line and outside a quote, so that whose words they are stays clear.
+    Only whole sentences are kept, so that a decision never loses its "not". Only someone who can make a decision
+    gets the later ones. Text they quote isn't theirs, so phrases in it don't count.
     """
     text = post["body"]
-    spans = [(0, cut)]
+    if post.get("partial"):
+        return {**post, "body": _truncate(text, cut)}
+    starts, ends = _sentence_breaks(text)
+    spans = [(0, max((end for end in ends if end <= cut), default=ends[0]))]
     quotes = [match.span() for match in QUOTED_LINE_RE.finditer(text)]
     for match in DECISION_RE.finditer(text) if _can_decide(post["role"]) else ():
         if any(start <= match.start() < end for start, end in quotes):
             continue
-        start = max([match.start() - CONTEXT_DECISION_MARGIN, *(end for _, end in quotes if end <= match.start())])
-        end = match.end() + CONTEXT_DECISION_MARGIN
-        if start <= spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
-        else:
+        start = max(start for start in starts if start <= match.start())
+        end = min(end for end in ends if end >= match.end())
+        if text[spans[-1][1] : start].strip():
             spans.append((start, end))
-
-    def starts_sentence(start: int) -> bool:
-        """Whether a part starts right after a quote, with nothing of its author's left unfinished before the quote."""
-        before = QUOTED_LINE_RE.sub("", text[:start]).rstrip()
-        return any(start == end for _, end in quotes) and (not before or bool(re.search(rf"{FULL_STOP}\Z", before)))
-
-    # A blank line marks a part whose first sentence is whole.
-    body = CONTEXT_CUT_MARK.join(("\n" if starts_sentence(start) else "") + text[start:end].strip() for start, end in spans)
-    return {**post, "body": body if spans[-1][1] >= len(text) else f"{body}…"}
+        else:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+    body = CONTEXT_CUT_MARK.join(text[start:end].strip() for start, end in spans)
+    return {**post, "body": body if spans[-1][1] >= len(text) else f"{body} …"}
 
 
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
@@ -1005,7 +1031,7 @@ def build_review_context(
         if pr_author_type != "User":
             role = "PR author, bot"  # Shown, but it can't make decisions, even in a private repository.
         if role:
-            description = {"author": pr_author, "role": role, "body": _truncate(description_text, CONTEXT_DESCRIPTION_MAX_CHARS)}
+            description = {"author": pr_author, "role": role, **_limit_post(description_text.strip(), CONTEXT_DESCRIPTION_MAX_CHARS)}
 
     if not candidates and not description:
         return None
@@ -1599,35 +1625,16 @@ def _plain_words(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.lower()))
 
 
-def _whole_sentences(text: str) -> list[str]:
-    """The kept parts of a post (see _cut_post and _truncate), without quoted lines or the sentences a cut runs through.
-
-    The words that are missing there could change what the sentence says, such as the "not" of a refusal.
-    """
-    # An "…" at the end of a short post is its author's.
-    cut_at_end = text.endswith("…") and len(text) > min(CONTEXT_CUTS) // 2
-    parts = (text[:-1] if cut_at_end else text).split(CONTEXT_CUT_MARK)
-    whole = []
-    for i, part in enumerate(parts):
-        part = QUOTED_LINE_RE.sub(">", part)  # Leaving the ">", so that no blank line appears between two halves of a sentence.
-        if i + 1 < len(parts) or cut_at_end:
-            ends = [match.end() for match in SENTENCE_END_RE.finditer(part)]
-            part = part[: ends[-1]] if ends else ""
-        if i and not part.startswith("\n"):  # See _cut_post.
-            start = SENTENCE_START_RE.search(part)
-            part = part[start.end() :] if start else ""
-        whole.append(part)
-    return whole
-
-
 def _wrote(post: dict[str, Any], quote: str) -> bool:
-    """Whether the post's author wrote the words in `quote` there themselves, in sentences shown whole.
+    """Whether the post's author wrote the words in `quote` there themselves, next to each other.
 
     Text they quote (`>` lines) isn't theirs: it can hold an outsider's words, or HOW_TO_ACCEPT.
     """
     words = _plain_words(quote)
-    parts = [_plain_words(part) for part in _whole_sentences(str(post.get("body") or ""))]
-    return bool(words) and any(f" {words} " in f" {part} " for part in parts)
+    if not words or post.get("partial"):
+        return False
+    parts = str(post.get("body") or "").split(CONTEXT_CUT_MARK)
+    return any(f" {words} " in f" {_plain_words(QUOTED_LINE_RE.sub('', part))} " for part in parts)
 
 
 def parse_thread_verdict(data: Any, original_severity: str) -> dict[str, str]:

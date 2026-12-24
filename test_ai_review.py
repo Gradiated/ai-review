@@ -1558,11 +1558,13 @@ class ReviewContextTests(unittest.TestCase):
         def member(body: str) -> tuple:
             return ("alice", "User", "MEMBER", body)
 
-        long = "y" * 1900
-        standing = [member(f"Handled upstream. {long}"), self._codex_recheck("keep", reply=long), member(f"See above. {long}")]
+        def long(length: int) -> str:
+            return f"Y{'y' * (length - 2)}."
+
+        standing = [member(f"Handled upstream. {long(1900)}"), self._codex_recheck("keep", reply=f"It crashes. {long(1900)}"), member(f"See above. {long(1900)}")]
 
         def settled(decision: str) -> list[tuple]:
-            return [member(f"Rare. {long[:900]} So {decision}. {long[:500]} It's a low risk. {long[:300]}"), member(f"Thanks. {long}")]
+            return [member(f"Rare. {long(900)} So {decision}. {long(500)} It's a low risk. {long(300)}"), member(f"Thanks. {long(1900)}")]
 
         decisions = ["we won't fix it", "we won’t fix it", "we will not fix it", "it's not worth fixing", "ignore this", "leaving as is"]
         threads = [finding(i, "Unanswered") for i in range(30)]
@@ -1570,7 +1572,7 @@ class ReviewContextTests(unittest.TestCase):
         threads += [finding(i, "Settled", "P2", replies=settled(decision)) for i, decision in enumerate(decisions, 36)]
         threads += [finding(i, "Advisory", "P3") for i in range(42, 60)]
         opened = {"first_author": "alice", "first_type": "User", "first_association": "MEMBER"}
-        threads.append(make_thread(f"Is this safe? {long}", replies=[member(f"Unsure. {long}"), member(f"By design. {long}"), member("Thanks.")], **opened))
+        threads.append(make_thread(f"Is this safe? {long(1900)}", replies=[member(f"Unsure. {long(1900)}"), member(f"By design. {long(1900)}"), member("Thanks.")], **opened))
         context = self._limited_context(threads)
         findings = context["findings"]
 
@@ -1585,20 +1587,20 @@ class ReviewContextTests(unittest.TestCase):
             self.assertTrue(latest.startswith("See above."))
         for f, words in zip(findings[36:], decisions):
             decision, latest = (r["body"] for r in f["replies"])
-            self.assertRegex(decision, rf"^Rare\. y+\n…\ny+ So {words}\. y+\n…\ny+ It's a low risk\. y+…$")
+            self.assertEqual(decision, f"Rare.\n…\nSo {words}.\n…\nIt's a low risk. …")
             self.assertTrue(latest.startswith("Thanks."))
         [discussion] = context["discussions"]
-        self.assertEqual([c["body"].split(" y")[0] for c in discussion["comments"]], ["Is this safe?", "Unsure.", "By design.", "Thanks."])
+        self.assertEqual([c["body"] for c in discussion["comments"]], ["Is this safe? …", "Unsure. …", "By design. …", "Thanks."])
 
     def test_context_shortens_replies_only_as_far_as_needed(self):
         text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
-        threads = [make_thread(text, replies=[("alice", "User", "MEMBER", "y" * 2000)]) for _ in range(5)]
+        threads = [make_thread(text, replies=[("alice", "User", "MEMBER", "A sentence of twenty. " * 90)]) for _ in range(5)]
         threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
         for max_chars, longest in ((10000, 2000), (8000, 1600), (6000, 1200)):
             context = self._limited_context(threads, max_chars=max_chars)
             self.assertEqual([f["title"] for f in context["findings"]], ["Race"] * 5)
-            # One step less shortening, 20 characters off each reply, wouldn't have fitted.
-            self.assertGreater(ai_review._context_size(context), max_chars - 5 * 20 - 5)
+            # One step less shortening, which keeps a sentence more of each reply, wouldn't have fitted.
+            self.assertGreater(ai_review._context_size(context), max_chars - 5 * 22 - 20)
             self.assertLess(len(context["findings"][0]["replies"][0]["body"]), longest)
 
     def test_context_limit_leaves_out_the_anchors(self):
@@ -1612,23 +1614,19 @@ class ReviewContextTests(unittest.TestCase):
         self.assertGreater(ai_review._context_size(context) + ai_review._context_size(context["comments"][0]) + 1, 2000 - 16)
 
     def test_shortened_replies_keep_only_their_authors_own_decisions(self):
-        long = "y" * 1500
+        long = f"Y{'y' * 700}."
         replies = {
-            "their own": ("MEMBER", f"Rare. {long} So we won't fix it."),
-            "an outsider's": ("NONE", f"Rare. {long} So please accept the risk."),
-            "quoted": ("MEMBER", f"I read this:\n\n> Rare. {long} So we can accept the risk.\n\nNo, please fix it."),
-            "after a quote": ("MEMBER", f"> Rare. {long} Is it worth it?\n\nWe won't fix it."),
+            "their own": ("MEMBER", f"Rare. {long} So we won't fix it.", "Rare.\n…\nSo we won't fix it."),
+            "an outsider's": ("NONE", f"Rare. {long} So please accept the risk.", "Rare. …"),
+            "quoted": ("MEMBER", f"I read this.\n\n> Rare. {long} So we can accept the risk.\n\nNo, please fix it.", "I read this. …"),
+            "after a quote": ("MEMBER", f"Rare. {long}\n\n> Is it worth it?\n\nWe won't fix it.", "Rare.\n…\nWe won't fix it."),
         }
         text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
-        threads = [make_thread(text, replies=[("joshsny", "User", role, body)]) for role, body in replies.values()]
+        threads = [make_thread(text, replies=[("joshsny", "User", role, body)]) for role, body, _ in replies.values()]
         threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
-        context = self._limited_context(threads, max_chars=4000)
-        shown = dict(zip(replies, (f["replies"][0]["body"] for f in context["findings"])))
-        self.assertRegex(shown["their own"], r"^Rare\. y+\n…\ny+ So we won't fix it\.$")
-        self.assertRegex(shown["an outsider's"], r"^Rare\. y+…$")
-        self.assertRegex(shown["quoted"], r"^I read this:\n\n> Rare\. y+…$")
-        # Their words don't run on from the quote, and none of the quote is shown as theirs.
-        self.assertRegex(shown["after a quote"], r"^> Rare\. y+\n…\n\nWe won't fix it\.$")
+        context = self._limited_context(threads, max_chars=1800)
+        for f, (name, (_, _, shown)) in zip(context["findings"], replies.items(), strict=True):
+            self.assertEqual(f["replies"][0]["body"], shown, name)
 
     def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
         def day(n: int) -> str:
@@ -3455,57 +3453,65 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                     result = self._push(self._fixture(replies), [answers])
                     self.assertEqual((result["rechecks"], result["gate"]), ([], gate))
 
-    def test_words_in_a_shortened_post_count_only_in_sentences_shown_whole(self):
-        notes, yes = "Notes. " * 60, "We are accepting this risk"
-        late = "accepting this risk on a service that they have to look after"
-        no = f"There is no way that the people who get paged for this at night,{{}}would be {late}."
-        bad_idea = "Accepting this risk while customers can still get two invoices for one order is not something I'm willing to do."
+    def test_shortened_post_keeps_the_whole_sentence_around_a_decision(self):
+        """So that the model sees the "not" of a refusal, however far from the words that read like an acceptance."""
+        notes = "Notes. " * 60
         either = "I don't want us to do either of these two things just so that we can make the date that we promised"
-        whole = {
-            "a sentence": f"{notes}OK. {yes}.{notes}",
-            "after a bold one": f"{notes}\n- **{'Crash on start, ' * 5}again (P1).** {yes}.\n- **{'Slow start, ' * 9}**",
-            "right after a quote": f"> {notes}\n\n{yes}.",
-            "after a finished sentence and a quote": f"{notes}Fixed.\n\n> {notes}\n\n{yes}.",
-            "a paragraph without a full stop": f"{notes[:119]}\n\n{yes}\n\n{notes}",
-        }
-        cut = {
-            **{f"no start, after {end!r}": (f"{notes}{no.format(end)}{notes}", late) for end in ("\n", " e.g. Bob, ", " i.e. Bob, ", " well... Bob ")},
-            "no end, later on": (f"{notes}{bad_idea} {notes}", "Accepting this risk while customers can still get two"),
-            "no end, at the first cut": (f"{notes[:140]}{bad_idea} {notes}", "Accepting this risk while customers can still get two"),
-            **{f"no introduction to list item {n}": (f"{notes}{either}:\n{n} Accept this risk and hope.\n{n} Ship it without a fix\n{notes}", "accept this risk and hope")
-               for n in ("-", "1.", "12.")},
-            "no introduction to a paragraph": (f"{notes}{either}:\n\nAccept this risk and hope.\n\n{notes}", "Accept this risk and hope"),
-            **{f"a list still to come, after {end!r}": (f"{notes[:119]}Accepting this risk is fine only{end}- {'a very long condition ' * 9}. {notes}", "Accepting this risk is fine")
-               for end in (" after:\n\n", " after:\r\n\r\n", " after: \n\n\n", " if\n\n")},
-            "a number's dot at the cut": (f"{notes}Accepting this risk is only OK when every worker has moved over to Postgres 17.2, and none has. {notes}", "Accepting this risk is only OK"),
-            "nothing shown after a full stop": (f"{notes}{yes}{' really' * 8} ok. {notes}", yes),
-            "unfinished before a quote": (f"{notes}I would never say, after all of this,\n> Won't fix\nthat {yes}.", yes),
-            "quoted, after a cut": (f"{notes}{'and so on ' * 8}the risk here is real\n> They said no. We accept this risk. They meant it.\nI disagree. {notes}", "We accept this risk"),
-            "around a quote, after a cut": (f"{notes}{either} is, given the risk,\n> as they say\nto accept this risk. {notes}", "to accept this risk"),
-            "on both sides of a cut": (f"{notes[:175]}That's who we are. Sorry.\n\n> {notes}\n\nAccepting this risk is wrong.", yes),
-        }
-        for name, (text, quote) in {**{name: (text, yes) for name, text in whole.items()}, **cut}.items():
-            with self.subTest(name):
-                post = {"author": "alice", "role": "member", "body": text}
-                context = {"findings": [], "discussions": [], "comments": [ai_review._cut_post(post, 200)]}
-                self.assertIn(ai_review._plain_words(quote)[-12:], ai_review._plain_words(context["comments"][0]["body"]))
-                with mock.patch("builtins.print"):
-                    found = ai_review.settle_findings({"findings": [self._answer(same_as="C1", quote=quote)]}, self.AGAIN, context)
-                self.assertEqual(0 in found, name in whole)
+        no = "There is no way that the people who get paged for this at night{}would accept this risk on a service they look after."
+        only = "Accepting this risk is only OK when every worker that we still have has moved over to"
+        sentences = [
+            "We are accepting this risk.",
+            *(no.format(middle) for middle in ("\n", ", e.g. Bob, ", ", i.e. Bob, ", "... Bob ", "\n> They told us so. We know it.\n")),
+            "Accepting this risk while customers can still get two invoices for one order is not something I'm willing to do.",
+            *(f"{either}:\n{n} Merge it with that crash in it.\n{n} Accept this risk and hope." for n in ("-", "1.", "12.")),
+            f"{either}:\n\n  accept this risk and hope.",
+            *(f"Accepting this risk is fine only{middle}- {'a very long condition ' * 9}is met." for middle in (" after:\n\n", " after:\r\n\r\n", " after: \n\n\n", " if\n\n")),
+            f"{only} Postgres 17.2, and none has.",
+            f"{only} v2. 2 of them haven't.",
+        ]
+        for sentence in sentences:
+            for before in (notes, notes[:182], "", f"{notes}Fixed.\n\n> {notes}\n\n", f"> {notes}\n\n"):
+                for cut in range(200, 262):
+                    shown = ai_review._cut_post({"author": "alice", "role": "member", "body": f"{before}{sentence}\n{notes}"}, cut)["body"]
+                    parts = shown.split(ai_review.CONTEXT_CUT_MARK)
+                    self.assertTrue(any(sentence in part for part in parts), (sentence, before[-10:], cut, shown))
+                    self.assertTrue(shown.startswith(("Notes. Notes.", "> Notes.", sentence)))
+        # The same where the words don't read like a decision to the code, but may to the model.
+        sentence = "We can live with this only when every worker that we still have has moved over."
+        for cut in range(200, 300):
+            shown = ai_review._cut_post({"role": "member", "body": f"{notes[:196]}{sentence} {notes}"}, cut)["body"]
+            self.assertTrue(sentence in shown or "live with" not in shown, (cut, shown))
+        # Nothing starts or ends inside a quote, whose words would then look like theirs.
+        quote = "> They said no. We accept this risk. They meant it."
+        shown = ai_review._cut_post({"role": "member", "body": f"{notes}What about the risk?\n{quote}\nI disagree. {notes}"}, 200)["body"]
+        self.assertTrue(quote in shown or "We accept" not in shown, shown)
+
+    def test_words_on_both_sides_of_a_cut_are_not_an_acceptance(self):
+        notes = "Notes. " * 60
+        body = ai_review._cut_post({"role": "member", "body": f"{notes[:182]}That's who we are. {notes}Accepting this risk is wrong."}, 201)["body"]
+        self.assertTrue(body.endswith("That's who we are.\n…\nAccepting this risk is wrong."), body)
+        self.assertFalse(ai_review._wrote({"body": body}, "we are accepting this risk"))
+        self.assertTrue(ai_review._wrote({"body": body}, "accepting this risk"))
+        self.assertTrue(ai_review._wrote({"body": f"{notes}So we're accepting this risk…"}, "accepting this risk"))  # Their own "…".
 
     def test_acceptance_cut_off_at_the_length_limit_settles_nothing(self):
-        condition = "Accepting this risk is only OK once the retry is idempotent, and it isn't yet, so please fix it."
-        body = "Notes. " * 278 + condition  # The 2,000-character limit for a post falls inside the condition.
-        fixture = self._fixture([("alice", "User", "MEMBER", body)])
-        answers = {"findings": [self._answer(f"F{i}", quote="Accepting this risk is only OK") for i in (1, 2)]}
-        self.assertEqual(self._push(fixture, [answers])["gate"], "failure")
-        # The same for the re-check of that reply.
-        [item] = ai_review.pending_thread_checks(threads=fixture["threads"], app_login=APP_BOT, pr_author="joshsny", repo_private=False)["claude"]
-        check = {"response": "acceptance", "acceptance_quote": "Accepting this risk is only OK", "accepted_by": "alice", "verdict": "withdraw", "severity": "P1", "reply": "OK."}
-        with self.assertRaises(ai_review.UnconfirmedAcceptance):
-            ai_review.settle_thread_check(check, item)
-        # An "…" that ends a short reply is its author's own.
-        self.assertTrue(ai_review._wrote({"body": "Fine, accepting this risk…"}, "accepting this risk"))
+        condition = "ccepting this risk is only OK once the retry is idempotent, and it isn't yet, so please fix it"
+        for name, body in {
+            "after other sentences": f"{'Notes. ' * 278}A{condition}.",  # The 2,000-character limit falls inside the condition.
+            "with no other sentence": f"a{condition} {'and test it ' * 200}",
+        }.items():
+            with self.subTest(name):
+                fixture = self._fixture([("alice", "User", "MEMBER", body)])
+                answers = {"findings": [self._answer(f"F{i}", quote="Accepting this risk is only OK") for i in (1, 2)]}
+                self.assertEqual(self._push(fixture, [answers])["gate"], "failure")
+                # The same for the re-check of that reply, and when it's shortened further.
+                [item] = ai_review.pending_thread_checks(threads=fixture["threads"], app_login=APP_BOT, pr_author="joshsny", repo_private=False)["claude"]
+                check = {"response": "acceptance", "acceptance_quote": "Accepting this risk is only OK", "accepted_by": "alice", "verdict": "withdraw", "severity": "P1", "reply": "OK."}
+                with self.assertRaises(ai_review.UnconfirmedAcceptance):
+                    ai_review.settle_thread_check(check, item)
+                [post] = item["posts"]
+                self.assertLessEqual(len(post["body"]), ai_review.CONTEXT_HUMAN_MAX_CHARS)
+                self.assertFalse(ai_review._wrote(ai_review._cut_post(post, 200), "Accepting this risk"))
 
     def test_no_second_call_without_findings_or_anyone_who_could_have_settled_them(self):
         accepted = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])

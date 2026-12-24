@@ -827,7 +827,7 @@ def _context_size(obj: Any) -> int:
     So they don't cost Codex any of the discussion. The largest, an anchor, is shorter than the rest of the shortest
     post, so they can't double the context.
     """
-    return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|start_hidden)":true)', "", json.dumps(obj, separators=(",", ":"))))
+    return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|incomplete)":true)', "", json.dumps(obj, separators=(",", ":"))))
 
 
 def _is_decision(post: dict[str, str]) -> bool:
@@ -850,11 +850,15 @@ def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
 
 
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
-    """A context item with every post shortened by _cut_post, and a finding's text cut to `cut` characters."""
+    """A context item with its posts shortened by _cut_post, and a finding's text cut to `cut` characters.
+
+    Where a re-check has recorded an acceptance, the posts stay as they are: it stands whatever its words, so
+    _cut_post can't tell which post holds it.
+    """
     if "role" in item:
         return _cut_post(item, cut)
     key = "replies" if "replies" in item else "comments"
-    short = {**item, key: [_cut_post(post, cut) for post in item[key]]}
+    short = {**item, key: [post if item.get("accepted") else _cut_post(post, cut) for post in item[key]]}
     if "body" in item:
         short["body"] = _truncate(item["body"], cut)
     return short
@@ -881,8 +885,8 @@ def build_review_context(
     The result is size-capped so it can be passed between jobs. The description comes first,
     then uncleared P0/P1 findings, answered or not, since a reviewer can't re-check one it isn't
     shown, then decisions (accepted risk, won't fix, follow-up...), then other answered findings,
-    the newest of each first. If these don't fit, they are shortened (see CONTEXT_CUTS) before any
-    is left out, and nothing else is shown. Otherwise other comments and threads, then unanswered
+    the newest of each first. If these don't fit, nothing else is shown, and they are shortened (see
+    CONTEXT_CUTS), except for posts that hold a decision, before any is left out. Otherwise other comments and threads, then unanswered
     advisory findings, fill the space that's left.
     """
     app_slug = _bare_login(app_login)
@@ -944,9 +948,9 @@ def build_review_context(
         posts = [post for post in (_graphql_post(c, pr_author, repo_private) for c in nodes) if post]
         if posts:
             shown = posts[-CONTEXT_MAX_THREAD_POSTS:]
-            # Without its first post, by a bot or an outsider or too far back, what the thread is about isn't clear.
-            hidden = shown[0]["anchor"] != f"discussion_r{first.get('databaseId')}"
-            add("discussion", post_tier(posts), raised_at, {**state, "comments": shown, **({"start_hidden": True} if hidden else {})})
+            # Without every post, such as one by a bot or an outsider, what an acceptance in the thread is about isn't clear.
+            incomplete = {"incomplete": True} if len(shown) != len(nodes) else {}
+            add("discussion", post_tier(posts), raised_at, {**state, "comments": shown, **incomplete})
 
     # Findings without a thread only appear in review summaries; keep the latest copy of each.
     summary_findings: dict[tuple[str, ...], tuple[str, dict[str, Any]]] = {}
@@ -1816,8 +1820,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     The model only finds the acceptance: the words it copied must be in the item it named, in a post
     by the person it named, who must be able to decide. Then it's final, whatever else the model says.
     The quoted sentence must also use the words of an acceptance, since a reply or the description often just says
-    what the change does. Where a re-check has recorded the acceptance, any words will do. A thread that is shown
-    without its first post settles nothing, since what was accepted there can't be seen.
+    what the change does. Where a re-check has recorded the acceptance, any words will do. A thread that people
+    started settles nothing unless all of it is shown, since what was accepted there may not be seen.
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """
@@ -1835,7 +1839,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     if not any(f"F{i}" in by_finding for i in range(1, len(findings) + 1)):
         raise ReviewParseError("The check against the discussion named none of the findings.")
     items = discussion_posts(context)
-    unclear = {f"H{i}" for i, d in enumerate(context.get("discussions") or [], 1) if d.get("start_hidden")}
+    discussions = enumerate(context.get("discussions") or [], 1)
+    unclear = {f"H{i}" for i, d in discussions if d.get("incomplete") or any(post.get("cut") for post in d["comments"])}
     recorded = {f"T{i}" for i, f in enumerate(context.get("findings") or [], 1) if f.get("accepted")}
     settled: dict[int, dict[str, Any]] = {}
     for position in range(len(findings)):

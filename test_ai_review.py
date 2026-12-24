@@ -3432,6 +3432,24 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         fixture = self._fixture([("someone", "User", "NONE", "Let's skip this one."), skips, recheck(accepted=True)], roles={"someone": "read"})
         self.assertEqual(self._push(fixture, [answers])["gate"], "failure")
 
+    def test_recorded_acceptance_in_other_words_stands_on_a_long_discussion(self):
+        skips = f"Let's skip this one. {'Filler. ' * 60}"
+        crowd = [
+            make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", f"Other {i}", body="x" * 1100)), first_id=5000 + 10 * i, line=i + 50, path="b.py")
+            for i in range(80)
+        ]
+        recorded = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "OK.", "seen": 1001, "accepted": True}
+        answers = {"findings": [self._answer(f"F{i}", quote="Let's skip this one") for i in (1, 2)]}
+        for name, check, gate in (("recorded", recorded, "success"), ("not recorded", {**recorded, "accepted": False}, "failure")):
+            with self.subTest(name):
+                recheck = ai_review.format_thread_reply(reviewer="claude", model="m", commit=MID, check=check)
+                fixture = self._fixture([("alice", "User", "MEMBER", skips), (APP, "Bot", "NONE", recheck)])
+                fixture["threads"] += crowd
+                out, _ = self._run_cmd(["prepare"], fixture, {"EVENT": "pull_request_target"})
+                item = next(f for f in json.loads(out["review_context"])["findings"] if f["title"] == "Null deref")
+                self.assertEqual(item["replies"][0].get("cut", False), gate == "failure")  # The discussion is over the limit.
+                self.assertEqual(self._push(fixture, [answers])["gate"], gate)
+
     def test_words_of_an_acceptance(self):
         # The examples the README gives people.
         [examples] = re.findall(r"The sentence must use words that say so: (.*?)\. ", (ROOT / "README.md").read_text())
@@ -3555,10 +3573,14 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         for body, gate in ((holds, "success"), (f"{holds} {filler * 2}", "failure")):
             self.assertEqual(self._push(self._fixture([("alice", "User", "MEMBER", body)]), [accepts])["gate"], gate)
 
-    def test_thread_shown_without_its_first_post_settles_nothing(self):
+    def test_thread_people_started_settles_nothing_unless_all_of_it_is_shown(self):
         def thread(kind: str, replies: int = 0, **first) -> dict:
             more = [("sam", "User", "MEMBER", "Hm.")] * replies
             return make_thread("Rename this variable.", first_type=kind, replies=[*more, ("alice", "User", "MEMBER", "Won't fix.")], first_id=3000, line=30, **first)
+
+        def talk(*replies, opens="Rename this variable.") -> dict:
+            replies = [*replies, ("alice", "User", "MEMBER", "Won't fix.")]
+            return make_thread(opens, first_type="User", first_author="sam", first_association="MEMBER", replies=replies, first_id=3000, line=30)
 
         answers = {"findings": [self._answer(f"F{i}", "H1", quote="Won't fix") for i in (1, 2)]}
         for name, opened, gate in (
@@ -3566,6 +3588,10 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             ("by another bot", thread("Bot", first_author="linter"), "failure"),
             ("by an outsider", thread("User", first_author="someone"), "failure"),
             ("too far back", thread("User", first_author="sam", first_association="MEMBER", replies=10), "failure"),
+            ("without a bot's reply", talk(("linter", "Bot", "NONE", "Renamed. Only the comment is left.")), "failure"),
+            ("without an outsider's reply", talk(("someone", "User", "NONE", "Renamed. Only the comment is left.")), "failure"),
+            ("with a first post that is cut", talk(opens="Rename this variable. " * 100), "failure"),
+            ("with another post that is cut", talk(("sam", "User", "MEMBER", "Renamed. Only the comment is left. " * 60)), "failure"),
         ):
             with self.subTest(name):
                 fixture = self._fixture(roles={"someone": "read"})

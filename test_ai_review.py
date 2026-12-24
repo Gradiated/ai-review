@@ -1559,7 +1559,7 @@ class ReviewContextTests(unittest.TestCase):
             return ("alice", "User", "MEMBER", body)
 
         def long(length: int) -> str:
-            return f"Y{'y' * (length - 2)}."
+            return " ".join(["Filler."] * (length // 8))
 
         standing = [member(f"Handled upstream. {long(1900)}"), self._codex_recheck("keep", reply=f"It crashes. {long(1900)}"), member(f"See above. {long(1900)}")]
 
@@ -1587,10 +1587,12 @@ class ReviewContextTests(unittest.TestCase):
             self.assertTrue(latest.startswith("See above."))
         for f, words in zip(findings[36:], decisions):
             decision, latest = (r["body"] for r in f["replies"])
-            self.assertEqual(decision, f"Rare.\n…\nSo {words}.\n…\nIt's a low risk. …")
+            self.assertRegex(decision, rf"^Rare\.( Filler\.)+\n…\nFiller\. So {words}\. Filler\.\n…\nFiller\. It's a low risk\. Filler\. …$")
             self.assertTrue(latest.startswith("Thanks."))
         [discussion] = context["discussions"]
-        self.assertEqual([c["body"] for c in discussion["comments"]], ["Is this safe? …", "Unsure. …", "By design. …", "Thanks."])
+        for c, words in zip(discussion["comments"], (r"Is this safe\?", r"Unsure\.", r"By design\."), strict=False):
+            self.assertRegex(c["body"], rf"^{words}( Filler\.)+ …$")
+        self.assertEqual(discussion["comments"][-1]["body"], "Thanks.")
 
     def test_context_shortens_replies_only_as_far_as_needed(self):
         text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
@@ -1614,19 +1616,20 @@ class ReviewContextTests(unittest.TestCase):
         self.assertGreater(ai_review._context_size(context) + ai_review._context_size(context["comments"][0]) + 1, 2000 - 16)
 
     def test_shortened_replies_keep_only_their_authors_own_decisions(self):
-        long = f"Y{'y' * 700}."
+        long = " ".join(["Filler."] * 90)
+        start = r"^Rare\.( Filler\.)+"
         replies = {
-            "their own": ("MEMBER", f"Rare. {long} So we won't fix it.", "Rare.\n…\nSo we won't fix it."),
-            "an outsider's": ("NONE", f"Rare. {long} So please accept the risk.", "Rare. …"),
-            "quoted": ("MEMBER", f"I read this.\n\n> Rare. {long} So we can accept the risk.\n\nNo, please fix it.", "I read this. …"),
-            "after a quote": ("MEMBER", f"Rare. {long}\n\n> Is it worth it?\n\nWe won't fix it.", "Rare.\n…\nWe won't fix it."),
+            "their own": ("MEMBER", f"Rare. {long} So we won't fix it.", rf"{start}\n…\nFiller\. So we won't fix it\.$"),
+            "an outsider's": ("NONE", f"Rare. {long} So please accept the risk.", rf"{start} …$"),
+            "quoted": ("MEMBER", f"I read this.\n\n> Rare. {long} So we can accept the risk.\n\nNo, please fix it.", r"^I read this\. …$"),
+            "after a quote": ("MEMBER", f"Rare. {long}\n\n> Is it worth it?\n\nWe won't fix it.", rf"{start}\n…\nFiller\.\n\n> Is it worth it\?\n\nWe won't fix it\.$"),
         }
         text = ai_review.format_finding_markdown("codex", make_finding("P1", "Race"))
         threads = [make_thread(text, replies=[("joshsny", "User", role, body)]) for role, body, _ in replies.values()]
         threads.append(make_thread(ai_review.format_finding_markdown("codex", make_finding("P3", "Advisory"))))
-        context = self._limited_context(threads, max_chars=1800)
+        context = self._limited_context(threads, max_chars=2300)
         for f, (name, (_, _, shown)) in zip(context["findings"], replies.items(), strict=True):
-            self.assertEqual(f["replies"][0]["body"], shown, name)
+            self.assertRegex(f["replies"][0]["body"], shown, name)
 
     def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
         def day(n: int) -> str:
@@ -3463,11 +3466,23 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             "We are accepting this risk.",
             *(no.format(middle) for middle in ("\n", ", e.g. Bob, ", ", i.e. Bob, ", "... Bob ", "\n> They told us so. We know it.\n")),
             "Accepting this risk while customers can still get two invoices for one order is not something I'm willing to do.",
-            *(f"{either}:\n{n} Merge it with that crash in it.\n{n} Accept this risk and hope." for n in ("-", "1.", "12.")),
             f"{either}:\n\n  accept this risk and hope.",
             *(f"Accepting this risk is fine only{middle}- {'a very long condition ' * 9}is met." for middle in (" after:\n\n", " after:\r\n\r\n", " after: \n\n\n", " if\n\n")),
             f"{only} Postgres 17.2, and none has.",
             f"{only} v2. 2 of them haven't.",
+        ]
+        lists = [f"{either}:\n{n} Merge it with that crash in it.\n{n} Accept this risk and hope." for n in ("-", "1.", "12.")]
+        for sentence in [*sentences, *lists]:
+            starts, ends = ai_review._sentence_breaks(f"Notes. {sentence}\nNotes. Notes.")
+            inside = range(8, 7 + len(sentence))
+            self.assertEqual([start for start in starts if start in inside], [], sentence)
+            if sentence in sentences:  # A list item can end a part, but not start one.
+                self.assertEqual([end for end in ends if end in inside], [], sentence)
+        sentences += [
+            *lists,
+            # The sentences around it can hold it back.
+            "We could track this in a follow-up ticket. Leaving it open until somebody agrees to that.",
+            "This is the one thing that we can't do here. Accept the risk and move on.",
         ]
         for sentence in sentences:
             for before in (notes, notes[:182], "", f"{notes}Fixed.\n\n> {notes}\n\n", f"> {notes}\n\n"):
@@ -3489,8 +3504,8 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
     def test_words_on_both_sides_of_a_cut_are_not_an_acceptance(self):
         notes = "Notes. " * 60
         body = ai_review._cut_post({"role": "member", "body": f"{notes[:182]}That's who we are. {notes}Accepting this risk is wrong."}, 201)["body"]
-        self.assertTrue(body.endswith("That's who we are.\n…\nAccepting this risk is wrong."), body)
-        self.assertFalse(ai_review._wrote({"body": body}, "we are accepting this risk"))
+        self.assertTrue(body.endswith("That's who we are.\n…\nNotes. Accepting this risk is wrong."), body)
+        self.assertFalse(ai_review._wrote({"body": body}, "That's who we are. Notes. Accepting this risk"))
         self.assertTrue(ai_review._wrote({"body": body}, "accepting this risk"))
         self.assertTrue(ai_review._wrote({"body": f"{notes}So we're accepting this risk…"}, "accepting this risk"))  # Their own "…".
 
@@ -3510,7 +3525,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 with self.assertRaises(ai_review.UnconfirmedAcceptance):
                     ai_review.settle_thread_check(check, item)
                 [post] = item["posts"]
-                self.assertLessEqual(len(post["body"]), ai_review.CONTEXT_HUMAN_MAX_CHARS)
+                self.assertEqual(post["body"], ai_review._truncate(body, ai_review.CONTEXT_HUMAN_MAX_CHARS))  # Still shown.
                 self.assertFalse(ai_review._wrote(ai_review._cut_post(post, 200), "Accepting this risk"))
 
     def test_no_second_call_without_findings_or_anyone_who_could_have_settled_them(self):

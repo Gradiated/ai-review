@@ -780,15 +780,16 @@ def _sentence_breaks(text: str) -> tuple[list[int], list[int]]:
 
 
 def _limit_post(text: str, limit: int) -> dict[str, Any]:
-    """The first `limit` characters of a post, up to the last whole sentence.
+    """The first `limit` characters of a post. If that cuts a sentence, `whole` is how much of the text comes before it.
 
-    Without one, it's cut anywhere and marked `partial`: the words left out could change what the rest says, such as
-    the "not" of a refusal, so none of it counts as its author's decision (see _wrote).
+    The words left out could change what that sentence says, such as the "not" of a refusal, so nothing in it counts
+    as its author's decision (see _wrote).
     """
     if len(text) <= limit:
         return {"body": text}
-    *ends, _ = _sentence_breaks(text[: limit - 2])[1]
-    return {"body": f"{text[: ends[-1]]} …"} if ends else {"body": _truncate(text, limit), "partial": True}
+    body = _truncate(text, limit)
+    *ends, _ = _sentence_breaks(body)[1]
+    return {"body": body, "whole": ends[-1] if ends else 0}
 
 
 def _human_post(
@@ -847,26 +848,30 @@ def _is_decision(post: dict[str, str]) -> bool:
 def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
     """A post cut to about its first `cut` characters, plus each later sentence that reads like a decision.
 
-    Only whole sentences are kept, so that a decision never loses its "not". Only someone who can make a decision
-    gets the later ones. Text they quote isn't theirs, so phrases in it don't count.
+    Only whole sentences are kept, so that a decision never loses its "not", and each decision keeps its neighbours,
+    which can hold it back ("Proposed as a follow-up. Leaving this open until you agree."). Only someone who can make
+    a decision gets the later ones. Text they quote isn't theirs, so phrases in it don't count.
     """
     text = post["body"]
-    if post.get("partial"):
-        return {**post, "body": _truncate(text, cut)}
     starts, ends = _sentence_breaks(text)
     spans = [(0, max((end for end in ends if end <= cut), default=ends[0]))]
     quotes = [match.span() for match in QUOTED_LINE_RE.finditer(text)]
     for match in DECISION_RE.finditer(text) if _can_decide(post["role"]) else ():
         if any(start <= match.start() < end for start, end in quotes):
             continue
-        start = max(start for start in starts if start <= match.start())
-        end = min(end for end in ends if end >= match.end())
+        start = [start for start in starts if start <= match.start()][-2:][0]  # Of the sentence before it, if there is one.
+        end = [end for end in ends if end >= match.end()][:2][-1]  # Of the one after it.
         if text[spans[-1][1] : start].strip():
             spans.append((start, end))
         else:
             spans[-1] = (spans[-1][0], max(spans[-1][1], end))
     body = CONTEXT_CUT_MARK.join(text[start:end].strip() for start, end in spans)
-    return {**post, "body": body if spans[-1][1] >= len(text) else f"{body} …"}
+    short = {key: value for key, value in post.items() if key != "whole"}
+    if spans[-1][1] < len(text):
+        return {**short, "body": f"{body} …"}
+    if "whole" in post:  # The sentence that the length limit cut is still at the end.
+        short["whole"] = max(0, len(body) - (len(text) - post["whole"]))
+    return {**short, "body": body}
 
 
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
@@ -1631,10 +1636,8 @@ def _wrote(post: dict[str, Any], quote: str) -> bool:
     Text they quote (`>` lines) isn't theirs: it can hold an outsider's words, or HOW_TO_ACCEPT.
     """
     words = _plain_words(quote)
-    if not words or post.get("partial"):
-        return False
-    parts = str(post.get("body") or "").split(CONTEXT_CUT_MARK)
-    return any(f" {words} " in f" {_plain_words(QUOTED_LINE_RE.sub('', part))} " for part in parts)
+    parts = str(post.get("body") or "")[: post.get("whole")].split(CONTEXT_CUT_MARK)
+    return bool(words) and any(f" {words} " in f" {_plain_words(QUOTED_LINE_RE.sub('', part))} " for part in parts)
 
 
 def parse_thread_verdict(data: Any, original_severity: str) -> dict[str, str]:

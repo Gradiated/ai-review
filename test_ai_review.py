@@ -1468,9 +1468,11 @@ class ReviewContextTests(unittest.TestCase):
         def comment(i: int, body: str) -> dict:
             return {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": body, "created_at": f"2026-12-0{i + 1}T00:00:00Z"}
 
-        # The oldest comment is a decision; the newer ones are long chatter.
+        # The oldest comment is a decision; the newer ones are long chatter by the PR's author, who can't make one here.
         issue_comments = [comment(0, "We accept the risk of stale reads here.")]
-        issue_comments += [comment(i, f"chatter {i} " + "y" * 1500) for i in range(1, 6)]
+        issue_comments += [
+            {**comment(i, f"chatter {i} " + "y" * 1500), "user": {"login": "joshsny", "type": "User"}, "author_association": "NONE"} for i in range(1, 6)
+        ]
 
         context = ai_review.build_review_context(
             app_login=APP_BOT,
@@ -1528,11 +1530,12 @@ class ReviewContextTests(unittest.TestCase):
         # An outside contributor can't make a decision, so this only counts as an answer.
         threads += [finding("Answered", "codex", "P2", [reply("Won't fix.", "NONE")]) for _ in range(answered)]
         threads += [finding("Advisory", "codex", "P2") for _ in range(20)]
+        outsider = {"user": {"login": "joshsny", "type": "User"}, "author_association": "NONE"}
         comments = [comment(1, "Accepting the risk of stale reads.")]
-        comments += [comment(day, "Chatter about something else.") for day in range(2, 22)]
+        comments += [{**comment(day, "Chatter about something else."), **outsider} for day in range(2, 22)]
         # Small enough for any leftover space. An outside contributor can't make a decision here either.
-        comments.append({**comment(22, ""), "body": "Chatter."})
-        comments.append({**comment(23, ""), "user": {"login": "joshsny", "type": "User"}, "author_association": "NONE", "body": "Chatter: won't fix."})
+        comments.append({**comment(22, ""), **outsider, "body": "Chatter."})
+        comments.append({**comment(23, ""), **outsider, "body": "Chatter: won't fix."})
         context = self._limited_context(threads, comments=comments, max_chars=max_chars)
         kept = [f["title"] for f in context["findings"]] + [c["body"].split()[0] for c in context["comments"]]
         self.assertEqual(context["omitted"], len(threads) + len(comments) - len(kept))
@@ -1691,9 +1694,8 @@ class ReviewContextTests(unittest.TestCase):
         def answered(text: str, created_at: str) -> dict:
             return make_thread(finding, replies=[("alice", "User", "MEMBER", text)], created_at=created_at)
 
-        comments = [
-            {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": old} for text in ("Hm.", *accepts)
-        ]
+        comments = [{"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": old} for text in accepts]
+        comments.append({**comments[0], "user": {"login": "joshsny", "type": "User"}, "author_association": "NONE"})  # Can't decide.
         threads = [make_thread(text, created_at=old, **alice) for text in accepts] + [answered(text, old) for text in accepts]
         threads += [answered("Handled upstream.", new) for _ in range(40)]
         context = self._limited_context(threads, comments=comments, max_chars=12000)
@@ -1702,6 +1704,27 @@ class ReviewContextTests(unittest.TestCase):
         self.assertEqual([c["body"] for d in context["discussions"] for c in d["comments"]], accepts)
         self.assertEqual(replies[: len(accepts)], accepts)
         self.assertEqual(set(replies[len(accepts) :]), {"Handled upstream."})  # What still fits.
+
+    def test_comment_is_never_shown_without_every_later_one_by_someone_who_can_decide(self):
+        said = ["Left as is, by decision.", "Rebased.", "Notes. " * 100, "Sorry, I was wrong about the retry loop. Please fix it in this PR.", "Thanks. " * 200 + "And reopen it."]
+        alice = {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER"}
+        comments = [{**alice, "body": text, "created_at": f"2026-12-0{day}T00:00:00Z"} for day, text in enumerate(said, 1)]
+        reviews = [{**comments.pop(1), "submitted_at": "2026-12-02T00:00:00Z"}]  # A review summary counts the same.
+        said = [text.strip() for text in said]
+        blocker = make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", "Open", body="x" * 1100)), created_at="2026-11-01T00:00:00Z")
+        answered = make_thread(
+            ai_review.format_finding_markdown("codex", make_finding("P2", "Answered", body="x" * 1100)), replies=[("alice", "User", "MEMBER", "Handled upstream.")]
+        )
+        kept = set()
+        for max_chars in range(1200, 8000, 200):
+            context = self._limited_context([blocker] + [answered] * 20, reviews=reviews, comments=comments, max_chars=max_chars)
+            shown = [c["body"] for c in context["comments"]]
+            self.assertEqual(shown, said[len(said) - len(shown) :])  # In full, and the oldest are left out first.
+            titles = {f["title"] for f in context["findings"]}
+            self.assertIn("Open", titles)
+            self.assertTrue(len(shown) == len(said) or "Answered" not in titles)
+            kept.add(len(shown))
+        self.assertLess({0, len(said)}, kept)  # None of them, all of them and some.
 
     def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
         def day(n: int) -> str:
@@ -4015,6 +4038,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         for text, counts in (
             ("@gradiated-review rereview\n\nAccepting this risk.", True),
             ("/rereview\n\nAccepting this risk.", True),
+            ("@gradiated-review rereview\n\nForce-pushed. Accepting this risk.", True),
             ("Force-pushed. Accepting this risk. @gradiated-review", True),
             ("Re-review: accepting this risk @gradiated-review", True),
             ("Force unwrap here is deliberate, so accepting this risk.", True),

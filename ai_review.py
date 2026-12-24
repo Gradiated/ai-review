@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -113,12 +114,9 @@ CONTEXT_DESCRIPTION_MAX_CHARS = 4000
 CONTEXT_TITLE_MAX_CHARS = 200
 CONTEXT_MAX_THREAD_POSTS = 10
 CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what matters doesn't fit in full.
-CONTEXT_CUT_MARK = "\n…\n"  # Joins the kept parts of a shortened post.
-# Where a sentence clearly ends, or the next one starts: at a full stop, but not at "...", "17.", "1." or "e.g.", and not at a
-# line break, a blank line or a list item, which can all belong to the sentence before them ("I won't do either of these:").
-FULL_STOP = r"(?<![.…\d])(?<!\b\w)[.!?][\"'’”)\]*_`]*"
-SENTENCE_END_RE = re.compile(rf"{FULL_STOP}(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n)")
-SENTENCE_START_RE = re.compile(rf"{FULL_STOP}\s+(?=[\"'‘“(\[*_`]*[A-Z])")
+# Where a sentence clearly ends: at a full stop, but not at "...", "17.", "1." or "e.g.", and not at a line break or a
+# blank line, which can both belong to the sentence before them ("I won't do either of these:").
+SENTENCE_END_RE = re.compile(r"(?<![.…\d])(?<!\b\w)[.!?][\"'’”)\]*_`]*(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n)")
 QUOTED_LINE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)  # Text a post quotes, which isn't its author's.
 # Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
 DECISION_RE = re.compile(
@@ -779,38 +777,9 @@ def _strip_review_command(body: str, app_slug: str) -> str:
     return text if re.search(r"\w", text) else ""
 
 
-def _sentence_breaks(text: str) -> tuple[list[int], list[int]]:
-    """Where a post can be cut between its author's sentences: where a kept part can start, and where one can end.
-
-    Never inside a line they quote, whose words would then look like theirs. A part can start right after a
-    quote if they had finished their sentence before it.
-    """
-    quotes = [match.span() for match in QUOTED_LINE_RE.finditer(text)]
-
-    def own(match: re.Match[str]) -> bool:
-        return not any(start <= match.start() < end for start, end in quotes)
-
-    starts = [0, *(match.end() for match in SENTENCE_START_RE.finditer(text) if own(match))]
-    for _, end in quotes:
-        if text[end:].lstrip().startswith(">"):
-            continue  # The quote goes on.
-        before = QUOTED_LINE_RE.sub("", text[:end]).rstrip()
-        if not before or re.search(rf"{FULL_STOP}\Z", before):
-            starts.append(end)
-    return sorted(starts), [*(match.end() for match in SENTENCE_END_RE.finditer(text) if own(match)), len(text)]
-
-
 def _limit_post(text: str, limit: int) -> dict[str, Any]:
-    """The first `limit` characters of a post. If that cuts a sentence, `whole` is how much of the text comes before it.
-
-    The words left out could change what that sentence says, such as the "not" of a refusal, so nothing in it counts
-    as its author's decision (see _wrote).
-    """
-    if len(text) <= limit:
-        return {"body": text}
-    body = _truncate(text, limit)
-    *ends, _ = _sentence_breaks(body)[1]
-    return {"body": body, "whole": ends[-1] if ends else 0}
+    """The first `limit` characters of a post, marked `cut` if there's more. A cut post can't settle a finding (see _wrote)."""
+    return {"body": text} if len(text) <= limit else {"body": _truncate(text, limit), "cut": True}
 
 
 def _human_post(
@@ -853,12 +822,12 @@ def _parse_thread_finding(thread: dict[str, Any], body: str) -> dict[str, str] |
 
 
 def _context_size(obj: Any) -> int:
-    """An item's length in the review context, without its posts' anchors and whether it was accepted.
+    """An item's length in the review context, without the marks that only the check of Claude's findings uses.
 
-    Only the check of Claude's findings uses those, so they don't cost Codex any of the discussion. An anchor is
-    shorter than the rest of the shortest post, so they can't double the context.
+    So they don't cost Codex any of the discussion. The largest, an anchor, is shorter than the rest of the shortest
+    post, so they can't double the context.
     """
-    return len(re.sub(r',"(?:anchor":"[^"]*"|accepted":true)', "", json.dumps(obj, separators=(",", ":"))))
+    return len(re.sub(r',"(?:anchor":"[^"]*"|(?:accepted|cut|start_hidden)":true)', "", json.dumps(obj, separators=(",", ":"))))
 
 
 def _is_decision(post: dict[str, str]) -> bool:
@@ -867,32 +836,17 @@ def _is_decision(post: dict[str, str]) -> bool:
 
 
 def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
-    """A post cut to about its first `cut` characters, plus each later sentence that reads like a decision.
+    """A post cut to about its first `cut` characters, at the end of a sentence, and marked `cut`.
 
-    Only whole sentences are kept, so that a decision never loses its "not", and each decision keeps its neighbours,
-    which can hold it back ("Proposed as a follow-up. Leaving this open until you agree."). Only someone who can make
-    a decision gets the later ones. Text they quote isn't theirs, so phrases in it don't count.
+    One by someone who can make a decision is left as it is if it may hold one, since any other part of it could
+    hold that decision back ("Deferring this. It needs a migration. Not agreed yet, so keep this open.").
     """
     text = post["body"]
-    starts, ends = _sentence_breaks(text)
-    spans = [(0, max((end for end in ends if end <= cut), default=ends[0]))]
-    quotes = [match.span() for match in QUOTED_LINE_RE.finditer(text)]
-    for match in DECISION_RE.finditer(text) if _can_decide(post["role"]) else ():
-        if any(start <= match.start() < end for start, end in quotes):
-            continue
-        start = [start for start in starts if start <= match.start()][-2:][0]  # Of the sentence before it, if there is one.
-        end = [end for end in ends if end >= match.end()][:2][-1]  # Of the one after it.
-        if text[spans[-1][1] : start].strip():
-            spans.append((start, end))
-        else:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
-    body = CONTEXT_CUT_MARK.join(text[start:end].strip() for start, end in spans)
-    short = {key: value for key, value in post.items() if key != "whole"}
-    if spans[-1][1] < len(text):
-        return {**short, "body": f"{body} …"}
-    if "whole" in post:  # The sentence that the length limit cut is still at the end.
-        short["whole"] = max(0, len(body) - (len(text) - post["whole"]))
-    return {**short, "body": body}
+    own = QUOTED_LINE_RE.sub("", text)
+    if len(text) <= cut or _can_decide(post["role"]) and (DECISION_RE.search(own) or ACCEPTANCE_RE.search(own)):
+        return post
+    end = max((match.end() for match in SENTENCE_END_RE.finditer(text) if match.end() <= cut), default=0)
+    return {**post, "body": f"{text[:end]} …" if end else _truncate(text, cut), "cut": True}
 
 
 def _shorten_context_item(item: dict[str, Any], cut: int) -> dict[str, Any]:
@@ -989,7 +943,10 @@ def build_review_context(
             continue  # Not a finding (e.g. legacy or gate text); nothing human to keep.
         posts = [post for post in (_graphql_post(c, pr_author, repo_private) for c in nodes) if post]
         if posts:
-            add("discussion", post_tier(posts), raised_at, {**state, "comments": posts[-CONTEXT_MAX_THREAD_POSTS:]})
+            shown = posts[-CONTEXT_MAX_THREAD_POSTS:]
+            # Without its first post, by a bot or an outsider or too far back, what the thread is about isn't clear.
+            hidden = shown[0]["anchor"] != f"discussion_r{first.get('databaseId')}"
+            add("discussion", post_tier(posts), raised_at, {**state, "comments": shown, **({"start_hidden": True} if hidden else {})})
 
     # Findings without a thread only appear in review summaries; keep the latest copy of each.
     summary_findings: dict[tuple[str, ...], tuple[str, dict[str, Any]]] = {}
@@ -1653,13 +1610,14 @@ def _plain_words(text: str) -> str:
 
 
 def _wrote(post: dict[str, Any], quote: str) -> bool:
-    """Whether the post's author wrote the words in `quote` there themselves, next to each other.
+    """Whether the post's author wrote the words in `quote` there themselves.
 
-    Text they quote (`>` lines) isn't theirs: it can hold an outsider's words, or HOW_TO_ACCEPT.
+    Text they quote (`>` lines) isn't theirs: it can hold an outsider's words, or HOW_TO_ACCEPT. Nothing in a post that
+    is shown cut counts, since the part left out could change what the rest says.
     """
     words = _plain_words(quote)
-    parts = str(post.get("body") or "")[: post.get("whole")].split(CONTEXT_CUT_MARK)
-    return bool(words) and any(f" {words} " in f" {_plain_words(QUOTED_LINE_RE.sub('', part))} " for part in parts)
+    own_text = QUOTED_LINE_RE.sub("", str(post.get("body") or ""))
+    return bool(words) and not post.get("cut") and f" {words} " in f" {_plain_words(own_text)} "
 
 
 def _accepts(sentence: str) -> bool:
@@ -1673,17 +1631,15 @@ def _accepts(sentence: str) -> bool:
 
 def _quotes_acceptance(post: dict[str, Any], quote: str) -> bool:
     """Whether a sentence of the post that `quote` takes words from is an acceptance (see _accepts)."""
+    text = QUOTED_LINE_RE.sub("", str(post.get("body") or ""))
+    ends = [match.end() for match in SENTENCE_END_RE.finditer(text)]
+    ends += [match.end() for match in re.finditer(r"\n\s*\n|\n(?=\s*(?:[-*+]|\d+[.)])\s)", text)]  # Paragraphs and list items.
     joined, accepting = "", []
-    for part in str(post.get("body") or "")[: post.get("whole")].split(CONTEXT_CUT_MARK):
-        text = QUOTED_LINE_RE.sub("", part)
-        starts, ends = _sentence_breaks(text)
-        items = [match.end() for match in re.finditer(r"\n\s*\n|\n(?=\s*(?:[-*+]|\d+[.)])\s)", text)]  # Paragraphs and list items.
-        breaks = sorted({0, len(text), *starts, *ends, *items})
-        for start, end in zip(breaks, breaks[1:]):
-            if words := _plain_words(text[start:end]):
-                if _accepts(text[start:end]):
-                    accepting.append((len(joined), len(joined) + len(words)))
-                joined += f"{words} "
+    for start, end in itertools.pairwise(sorted({0, len(text), *ends})):
+        if words := _plain_words(text[start:end]):
+            if _accepts(text[start:end]):
+                accepting.append((len(joined), len(joined) + len(words)))
+            joined += f"{words} "
     found = re.finditer(rf"(?<!\S){re.escape(_plain_words(quote))}(?!\S)", joined)
     return any(begin < match.end() and match.start() < end for match in found for begin, end in accepting)
 
@@ -1833,9 +1789,8 @@ def render_settled_check_prompt(
         "has accepted that consequence.",
         "  - none: anything else, or if you aren't sure. General approval, such as \"LGTM\", answers no finding.",
         "- `quote`: for an acceptance, the words that say it and no more. Copy one unbroken passage exactly as that person "
-        "wrote it in that item, not text they quote from someone else, and leave nothing out of the middle. \"…\" marks where "
-        "a post was shortened: never use a sentence that is cut off there, as the missing words could change its meaning. "
-        "Otherwise leave it empty.",
+        "wrote it in that item, not text they quote from someone else, and leave nothing out of the middle. A post that ends "
+        "in \"…\" was shortened: never quote from it, as the missing part could change what it says. Otherwise leave it empty.",
         "- `by`: the login of the person who wrote those words, as in the item's `author`.",
         "- `reason`: one sentence.",
         "",
@@ -1861,7 +1816,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     The model only finds the acceptance: the words it copied must be in the item it named, in a post
     by the person it named, who must be able to decide. Then it's final, whatever else the model says.
     The quoted sentence must also use the words of an acceptance, since a reply or the description often just says
-    what the change does. Where a re-check has recorded the acceptance, any words will do.
+    what the change does. Where a re-check has recorded the acceptance, any words will do. A thread that is shown
+    without its first post settles nothing, since what was accepted there can't be seen.
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """
@@ -1879,6 +1835,7 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     if not any(f"F{i}" in by_finding for i in range(1, len(findings) + 1)):
         raise ReviewParseError("The check against the discussion named none of the findings.")
     items = discussion_posts(context)
+    unclear = {f"H{i}" for i, d in enumerate(context.get("discussions") or [], 1) if d.get("start_hidden")}
     recorded = {f"T{i}" for i, f in enumerate(context.get("findings") or [], 1) if f.get("accepted")}
     settled: dict[int, dict[str, Any]] = {}
     for position in range(len(findings)):
@@ -1896,6 +1853,8 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
             for p in items.get(item, [])
             if _can_decide(str(p.get("role") or "")) and str(p.get("author") or "").lower() == login and _wrote(p, quote)
         ]
+        if item in unclear:
+            posts = []
         if item not in recorded:
             posts = [p for p in posts if _quotes_acceptance(p, quote)]
         if posts:

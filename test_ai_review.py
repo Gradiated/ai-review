@@ -1674,6 +1674,35 @@ class ReviewContextTests(unittest.TestCase):
                 self.assertEqual((post["body"] == body, "cut" in post), (whole, not whole))
                 self.assertTrue(whole or post["body"].endswith("Filler. …") and body.startswith(post["body"][:-2]))
 
+    def test_context_over_the_limit_keeps_every_way_to_accept_a_finding(self):
+        [examples] = re.findall(r"The sentence must use words that say so: (.*?)\. ", (ROOT / "README.md").read_text())
+        accepts = [
+            *re.findall(r'"([^"]+)"', examples), "Left as is, by decision.", "Left this as is.", "By decision.", "We decided that.", "Deliberate.",
+            "We do this deliberately.", "It's like that on purpose.", "Not fixing this.", "Deferring this.",
+            "Tracked in a ticket.",  # Not an acceptance (see ACCEPTANCE_RE), but kept as a decision too.
+        ]
+        self.assertGreater(len(accepts), 5 + 9)
+
+        # The oldest posts: a comment, a thread a person started and a reply for each. Newer answers would take their place.
+        old, new = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+        alice = {"first_author": "alice", "first_type": "User", "first_association": "MEMBER"}
+        finding = ai_review.format_finding_markdown("codex", make_finding("P2", "Race"))
+
+        def answered(text: str, created_at: str) -> dict:
+            return make_thread(finding, replies=[("alice", "User", "MEMBER", text)], created_at=created_at)
+
+        comments = [
+            {"user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": old} for text in ("Hm.", *accepts)
+        ]
+        threads = [make_thread(text, created_at=old, **alice) for text in accepts] + [answered(text, old) for text in accepts]
+        threads += [answered("Handled upstream.", new) for _ in range(40)]
+        context = self._limited_context(threads, comments=comments, max_chars=12000)
+        replies = [reply["body"] for f in context["findings"] for reply in f["replies"]]
+        self.assertEqual([c["body"] for c in context["comments"]], accepts)
+        self.assertEqual([c["body"] for d in context["discussions"] for c in d["comments"]], accepts)
+        self.assertEqual(replies[: len(accepts)], accepts)
+        self.assertEqual(set(replies[len(accepts) :]), {"Handled upstream."})  # What still fits.
+
     def test_context_leaves_out_only_the_oldest_when_blockers_alone_overflow(self):
         def day(n: int) -> str:
             return f"2026-12-{n:02}T00:00:00Z"
@@ -3981,6 +4010,24 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             with self.subTest(name):
                 answers = {"findings": [self._answer(f"F{i}", item, by=by) for i in (1, 2)]}
                 self.assertEqual(self._push(fixture, [answers])["gate"], gate)
+
+    def test_comment_with_a_review_command_accepts_a_finding_only_if_no_other_word_is_dropped(self):
+        for text, counts in (
+            ("@gradiated-review rereview\n\nAccepting this risk.", True),
+            ("/rereview\n\nAccepting this risk.", True),
+            ("Force-pushed. Accepting this risk. @gradiated-review", True),
+            ("Re-review: accepting this risk @gradiated-review", True),
+            ("Force unwrap here is deliberate, so accepting this risk.", True),
+            ("Accepting this risk. @gradiated-review rereview", False),
+            ("Accepting this risk, but not before a @gradiated-review rereview", False),
+            ("Rereview first, then accepting this risk. @gradiated-review rereview", False),
+            ("Force-pushed. Accepting this risk after a rereview @gradiated-review", False),
+        ):
+            comment = {"id": 501, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "body": text, "created_at": "2026-12-01T00:00:00Z"}
+            context = ai_review.build_review_context(app_login=APP_BOT, pr_author="joshsny", threads=[], reviews_raw=[], issue_comments_raw=[comment])
+            with self.subTest(text), mock.patch("builtins.print"):
+                settled = ai_review.settle_findings({"findings": [self._answer(same_as="C1")]}, self.AGAIN[:1], context)
+                self.assertEqual(settled, {0: {"by": "alice", "anchor": "issuecomment-501"}} if counts else {})
 
     def test_thread_people_started_settles_nothing_unless_all_of_it_is_shown(self):
         def thread(kind: str, replies: int = 0, **first) -> dict:

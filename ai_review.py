@@ -121,7 +121,8 @@ CONTEXT_CUTS = range(1980, 180, -20)  # Text lengths to try, in turn, when what 
 # blank line, which can both belong to the sentence before them ("I won't do either of these:").
 SENTENCE_END_RE = re.compile(r"(?<![.…\d])(?<!\b\w)[.!?][\"'’”)\]*_`]*(?=\s+[\"'‘“(\[*_`]*[A-Z]|\s*\n)")
 QUOTED_LINE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)  # Text a post quotes, which isn't its author's.
-# Phrases that read like a decision about an issue. build_review_context uses them to choose what to keep.
+# Phrases that read like a decision about an issue. build_review_context uses them, and those of ACCEPTANCE_RE, to choose
+# what to keep.
 DECISION_RE = re.compile(
     r"\b(?:accept(?:s|ed|ing|able)?|risks?|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|intentional(?:ly)?|"
     r"by design|out of scope|follow[- ]?ups?|known (?:issue|limitation)s?|trade-?offs?|defer(?:red)?|"
@@ -787,8 +788,9 @@ def _strip_review_command(body: str, app_slug: str) -> str:
 def _loses_words(body: str, app_slug: str) -> bool:
     """Whether _strip_review_command drops more than the app's name and a command at the start, as in "not before a rereview"."""
     text = re.sub(rf"@{re.escape(app_slug)}\b", " ", body, flags=re.IGNORECASE)
-    text = re.sub(r"\A(?:\s|/(?:re-?)?review\b|(?:--)?force\b|re-?review\b)+", "", text, flags=re.IGNORECASE)
-    return _plain_words(text) != _plain_words(_strip_review_command(body, app_slug))
+    after_command = re.sub(r"\A(?:\s|/(?:re-?)?review\b|(?:--)?force\b|re-?review\b)+", "", text, flags=re.IGNORECASE)
+    # `text` itself when it only starts with a word like a command's, which isn't dropped ("Force-pushed").
+    return _plain_words(_strip_review_command(body, app_slug)) not in (_plain_words(text), _plain_words(after_command))
 
 
 def _limit_post(text: str, limit: int) -> dict[str, Any]:
@@ -855,7 +857,7 @@ def _json_size(obj: Any) -> int:
 
 def _is_decision(post: dict[str, str]) -> bool:
     """Whether a post reads like a decision by someone who can make one."""
-    return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]))
+    return _can_decide(post["role"]) and bool(DECISION_RE.search(post["body"]) or ACCEPTANCE_RE.search(post["body"]))
 
 
 def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:

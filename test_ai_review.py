@@ -3117,6 +3117,74 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
         self.assertIsNone(fresh_call["stdin"])
 
 
+class UsageLogTests(unittest.TestCase):
+    """The log says how many tokens Codex's review used, and nothing else from the session file that says so."""
+
+    @staticmethod
+    def _session(*counts) -> str:
+        """A session file with these running totals of input tokens. Like a real one, it holds the prompt."""
+        infos = [None, *({"total_token_usage": {"input_tokens": n, "cached_input_tokens": 1000, "output_tokens": 500}} for n in counts)]
+        events = [{"type": "user_message", "message": "PRIVATE"}, *({"type": "token_count", "info": info} for info in infos)]
+        return "".join(json.dumps({"type": "event_msg", "payload": event}) + "\n" for event in events)
+
+    def _codex(self, session: str | None, ending: str = "", timeout_s: int = 20) -> tuple:
+        """Run a Codex review whose CLI writes this session file, then ends so. Returns its result or error, and its log."""
+        writes = f"""
+import os, time
+session = pathlib.Path(os.environ["CODEX_HOME"], "sessions/2026/12/24/rollout-1.jsonl")
+session.parent.mkdir(parents=True)
+if {session!r} is not None:
+    session.write_text({session!r})
+{ending}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "work").mkdir()
+            Path(tmp, "codex").write_text(FAKE_CODEX.replace("__LOG__", repr(f"{tmp}/call.json")) + writes)
+            Path(tmp, "codex").chmod(0o755)
+            with (
+                mock.patch.dict(os.environ, {"PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"}),
+                mock.patch.object(tempfile, "tempdir", f"{tmp}/work"),
+                mock.patch("builtins.print") as log,
+            ):
+                run_args = {"checkout": Path(tmp), "gateway_url": "http://gateway.test", "api_key": "k", "model": "m", "effort": "high"}
+                try:
+                    result = ai_review._run_codex(base_sha=OLD, pr_title="t", custom_prompt="PRIVATE", timeout_s=timeout_s, **run_args)
+                except Exception as exc:  # noqa: BLE001
+                    result = exc
+            self.assertEqual(json.loads(Path(tmp, "call.json").read_text())["stdin"], "PRIVATE")  # It ran.
+            self.assertEqual(list(Path(tmp, "work").iterdir()), [])  # The session file is gone.
+        return result, [call.args for call in log.call_args_list]
+
+    USED = [("Codex review used: prompt_characters 7, input_tokens 60,003, cached_input_tokens 1,000, output_tokens 500",)]
+
+    def test_codex_review_logs_its_tokens_or_nothing(self):
+        for name, session, logged in (
+            ("the last total", self._session(30001, 60003), self.USED),
+            ("no file", None, []),
+            ("no count", self._session(), []),
+            ("text for a number", self._session("PRIVATE"), []),
+            ("a line cut off", self._session(60003)[:-9], []),
+            ("another shape", "[1, 2]", []),
+        ):
+            with self.subTest(name):
+                result, log = self._codex(session)
+                self.assertEqual((result, log), ({"summary": "Patch is correct. No issues found.", "findings": []}, logged))
+
+    def test_session_file_is_deleted_when_codex_fails_or_times_out(self):
+        failed, log = self._codex(self._session(60003), "sys.exit(3)")
+        self.assertEqual((str(failed)[:25], log), ("codex exited with code 3:", self.USED))
+        late, log = self._codex(self._session(60003), "time.sleep(30)", timeout_s=1)
+        self.assertEqual((type(late), log), (subprocess.TimeoutExpired, []))
+
+    def test_only_the_codex_review_keeps_a_session_file(self):
+        with mock.patch.object(ai_review.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run:
+            run_args = {"checkout": ROOT, "gateway_url": "http://gateway.test", "api_key": "k", "model": "m", "effort": "high", "timeout_s": 1}
+            ai_review._run_codex_thread_check(prompt="p", **run_args)
+            with self.assertRaises(ai_review.ReviewParseError):  # No output.
+                ai_review._run_codex(base_sha=OLD, pr_title="t", **run_args)
+        self.assertEqual(["--ephemeral" in call.args[0] for call in run.call_args_list], [True, False])
+
+
 def pinned_claude_version() -> str:
     """The Claude CLI version review.yml installs. ci.yml installs the same one for RealClaudeCliTests."""
     workflow = (ROOT / ".github/workflows/review.yml").read_text(encoding="utf-8")
@@ -3233,9 +3301,12 @@ class RealClaudeCliTests(unittest.TestCase):
     def test_prompt_too_long_for_a_command_line_argument_reaches_the_model_whole(self):
         long = "".join(f"[{i:05}] A line of the discussion.\n" for i in range(6000)) + "The end."
         self.assertGreater(len(long), 200000)
-        result, prompt = self._call(ai_review._run_claude_thread_check, '{"verdict": "keep"}', prompt=long)
+        with mock.patch("builtins.print") as log:
+            result, prompt = self._call(ai_review._run_claude_thread_check, '{"verdict": "keep"}', prompt=long)
         self.assertTrue(long in prompt, f"{len(prompt)} characters, starting {prompt[:200]!r}")  # assertIn would print it all.
         self.assertEqual(result, {"verdict": "keep"})
+        used = rf"Claude check used: prompt_characters {len(long):,}, input_tokens 1, .*output_tokens 1, total_cost_usd [0-9.e-]+"
+        self.assertRegex(log.call_args.args[0], rf"^{used}$")
 
     def test_second_call_of_a_review_has_its_findings_and_the_threads_replies_and_comments(self):
         said = {

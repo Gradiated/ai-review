@@ -944,9 +944,7 @@ def build_review_context(
                 or (_is_app_author(c.get("author") or {}, app_slug) and parse_thread_marker(c.get("body") or ""))
                 for c in nodes[1:]
             )
-            # As in evaluate_pr_state.
-            cleared = recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
-            blocks = parsed["severity"] in BLOCKING_SEVERITIES and not cleared and not state["resolved_trusted"]
+            blocks = parsed["severity"] in BLOCKING_SEVERITIES and not _recheck_clears(recheck) and not state["resolved_trusted"]
             if blocks:
                 tier = 1
             elif (recheck and recheck.get("accepted")) or any(_is_decision(reply) for reply in replies):
@@ -1217,11 +1215,22 @@ def finding_comment_id(finding: dict[str, Any]) -> int | None:
 def unanswered_blockers(context: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """The P0/P1 findings of a review context that nothing has cleared, whose open thread waits for a person's answer.
 
-    By render_discussion's id. A review that finds one of these again can count its thread instead of opening another. One
-    with a reply that no re-check has answered yet isn't here: a repeat posts and blocks whatever becomes of that reply.
+    By render_discussion's id. A review that finds one of these again can count its thread instead of opening another, which
+    makes the thread block again if a clean review came after it. One with a reply that no re-check has answered yet isn't
+    here: a repeat posts and blocks whatever becomes of that reply.
     """
     findings = enumerate(context.get("findings") or [], 1)
     return {f"T{i}": f for i, f in findings if f.get("unanswered") and finding_comment_id(f)}
+
+
+def open_finding_threads(threads: list[dict[str, Any]], app_slug: str) -> set[int]:
+    """The findings, by comment id, whose thread is open and that no re-check has cleared."""
+    found = set()
+    for thread in threads:
+        nodes = (thread.get("comments") or {}).get("nodes") or []
+        if nodes and not thread.get("isResolved") and not _recheck_clears(_thread_posts(nodes, "", app_slug, "", False)[1]):
+            found.add(nodes[0].get("databaseId"))
+    return found
 
 
 def render_context_instructions(context: dict[str, Any], reviewer: str) -> str:
@@ -1338,6 +1347,11 @@ def parse_thread_marker(body: str) -> dict[str, Any] | None:
     if parsed.get("severity") not in BADGES or not isinstance(parsed.get("seen"), int):
         return None
     return parsed
+
+
+def _recheck_clears(recheck: dict[str, Any] | None) -> bool:
+    """Whether a finding's latest re-check withdrew it or lowered it below P1, so it no longer blocks."""
+    return bool(recheck) and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
 
 
 def _settled_through(check: dict[str, Any]) -> int:
@@ -1955,16 +1969,18 @@ def match_open_threads(
     """Which blocking findings repeat one in `waiting` (see unanswered_blockers), by position, from the same answer.
 
     Such a finding opens no thread of its own: an answer in that thread clears both. So one that may be a different problem
-    has to post as usual. That's one on another file, and all of those matched to the same thread, since at most one is sure
-    to be its problem. Findings already marked as settled need no thread.
+    has to post as usual. That's one on another file, and any whose thread another finding is matched to as well, since at
+    most one is sure to be its problem. Findings already marked as settled need no thread.
     """
     named = {
         position: thread
         for position, answer in _finding_answers(data, findings).items()
-        if _blocks(findings[position]) and (thread := waiting.get(_item_id(answer.get("open_thread"))))
+        if (thread := waiting.get(_item_id(answer.get("open_thread"))))
     }
     matched: dict[int, dict[str, Any]] = {}
     for position, thread in named.items():
+        if not _blocks(findings[position]):
+            continue
         file_path = findings[position].get("file") or ""
         same_file = bool(file_path) and f"{thread['location']}:".startswith(f"{file_path}:")
         if same_file and sum(other is thread for other in named.values()) == 1:
@@ -3568,6 +3584,18 @@ def cmd_post_review(args: argparse.Namespace) -> int:
         except (RuntimeError, ValueError) as exc:
             print(f"Could not read earlier reviews, so every finding gets a thread: {exc}", file=sys.stderr)
 
+    repeats = [f for f in findings if f.get("open_thread")]
+    if repeats:
+        # Whoever cleared a thread while the review ran hadn't seen that it found the problem again, so that finding posts.
+        try:
+            still_open = open_finding_threads(fetch_review_threads(repo, pr, token), app_slug) if app_slug else set()
+        except Exception as exc:  # noqa: BLE001 - without the threads, every finding posts.
+            still_open = set()
+            print(f"Could not read the review threads, so every finding gets its own: {exc}", file=sys.stderr)
+        for finding in repeats:
+            if finding["open_thread"]["id"] not in still_open:
+                del finding["open_thread"]
+
     # GitHub's create-review call can't take file-level comments, so they're posted first and
     # the review's marker records them as its own threads.
     file_threads: dict[int, int] = {}
@@ -3728,11 +3756,7 @@ def evaluate_pr_state(
             continue
         if not BLOCKING_BADGE_RE.search(c.get("body") or ""):
             continue
-        recheck = latest_recheck.get(c["id"])
-        recheck_cleared = bool(
-            recheck and (recheck["verdict"] == "withdraw" or recheck["severity"] not in BLOCKING_SEVERITIES)
-        )
-        if recheck_cleared or c["id"] in resolved_ids:
+        if _recheck_clears(latest_recheck.get(c["id"])) or c["id"] in resolved_ids:
             for rid in owners(c):
                 cleared_by_review[rid] = cleared_by_review.get(rid, 0) + 1
             cleared_ids.add(c["id"])

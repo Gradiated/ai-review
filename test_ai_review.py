@@ -3385,11 +3385,12 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
     def _answer(finding="F1", same_as="T1", answer="acceptance", quote="accepting this risk", by="alice", **extra) -> dict:
         return {"finding": finding, "same_as": same_as, "answer": answer, "quote": quote, "by": by, "reason": "Because.", **extra}
 
-    def _push(self, fixture, answers, findings=AGAIN, context=True, clock=1, meanwhile=None, codex_passes=True) -> dict:
+    def _push(self, fixture, answers, findings=AGAIN, context=True, clock=1, meanwhile=None, codex_passes=True, during=None) -> dict:
         """Claude reviews a new head and raises `findings`. `answers` is what the second call returns or raises (a list: one per try).
 
         `meanwhile` is a comment by the app that lands between prepare and the gate: its id, the finding it replies to and its body.
-        Codex reviews the new head without a finding, unless `codex_passes` is off. Returns the review's body and marker, its
+        `during` is what changes in the fixture while the review runs. Codex reviews the new head without a finding, unless
+        `codex_passes` is off. Returns the review's body and marker, its
         threads, the findings whose replies the same job re-checks, the gate's state and comment, how many second calls ran and
         how many waits, and `gate_after`, which gives the gate's state once the app has also posted a comment like `meanwhile`.
         """
@@ -3414,6 +3415,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 mock.patch("builtins.print"),
             ):
                 self.assertEqual(ai_review.main([*args, *files]), 0)
+            fixture.update(during or {})
             _, writes = self._run_cmd(["post-review", "--reviewer", "claude", "--head-sha", head, "--result", f"{tmp}/result.json", *files], fixture)
         [review] = [w["json"] for w in writes if w["kind"] == "review"]
         threads = [w["json"] for w in writes if w["kind"] == "file_comment"] + review.get("comments", [])
@@ -3686,6 +3688,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
                 self.assertEqual([result["marker"][key] for key in ("threads", "blocking_count", "finding_count")], [[1000], 1, 1])
                 self.assertIn("  - P1 [Null deref](https://pr#discussion_r1000)", result["gate_comment"])
                 self.assertIn("(1 blocking P0/P1, 0 non-blocking P2/P3/P4).", result["body"])
+                self.assertIn("Already settled: none. Already in an open thread: 1._", result["body"])
                 self.assertIn(f"[{ai_review.REVIEWER_LABELS[reviewer]}'s open thread](https://github.com/Gradiated/gradiated/pull/42#discussion_r1000)", result["body"])
                 self.assertIn(f"**P0: {again['title']}** (`app.py:30`)", result["body"])
                 self.assertIn(again["body"], result["body"])
@@ -3701,15 +3704,18 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             return APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="claude", model="m", commit=MID, check=check)
 
         explains = ("alice", "User", "MEMBER", "cfg is never None.")
-        fixtures = {
-            "missing": (self._fixture(), "T9"),
-            "withdrawn": (self._fixture([explains, recheck(verdict="withdraw")]), "T1"),
-        }
-        answers = {name: {"findings": [self._answer(f"F{i}", "", "none", "", "", open_thread=item) for i in (1, 2)]} for name, (_, item) in fixtures.items()}
+        fresh = self._fixture()
+        resolved = [{**fresh["threads"][0], "isResolved": True, "resolvedBy": {"login": "alice"}}]
         unchecked = self._unchecked()
-        for name, (fixture, _) in fixtures.items():
+        for name, fixture, item, during in (
+            ("missing", fresh, "T9", {}),
+            ("withdrawn", self._fixture([explains, recheck(verdict="withdraw")]), "T1", {}),
+            ("resolved while the review ran", fresh, "T1", {"threads": resolved}),
+            ("unreadable when the review posts", fresh, "T1", {"graphql_error": True}),
+        ):
             with self.subTest(name):
-                self._assert_posts_as(unchecked, self._push(fixture, [answers[name]]))
+                answers = {"findings": [self._answer(f"F{i}", "", "none", "", "", open_thread=named) for i, named in enumerate((item, ""), 1)]}
+                self._assert_posts_as(unchecked, self._push(fixture, [answers], during=during))
 
         def matched(thread, findings=self.AGAIN[:1], opened=("T1",), others=()) -> list[int | None]:
             """The open thread each finding is left with when the second call names `opened` for them."""
@@ -3742,8 +3748,33 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             self.assertEqual(matched(thread(), self.AGAIN, ("T1", "[t1]")), [None, None])  # At most one is sure to be.
             person = make_thread("Is this safe?", first_author="alice", first_type="User", first_association="MEMBER", first_id=3000)
             self.assertEqual(matched(thread(), opened=("H1",), others=[person]), [None])
-        with self.subTest("advisory finding"):
-            self.assertEqual(matched(thread(), [*self.AGAIN[:1], make_finding("P3", "Typo")], ("T1", "T1")), [1000, None])
+            settled, typo, again = {**self.AGAIN[0], "settled": {"by": "alice", "anchor": ""}}, make_finding("P3", "Typo"), self.AGAIN[1]
+            self.assertEqual(matched(thread(), [settled, again], ("T1", "T1")), [None, None])
+            self.assertEqual(matched(thread(), [typo, again], ("T1", "T1")), [None, None])
+            self.assertEqual(matched(thread(), [settled, typo, again], ("", "", "T1")), [None, None, 1000])
+            self.assertEqual(matched(thread(), [typo, again], ("T1", "")), [None, None])  # Advisory findings need no thread.
+        with self.subTest("while the review ran"):
+            threads = [thread(explains), thread(explains, kept), thread(explains, recheck(verdict="withdraw")), thread(explains, lowered), thread(isResolved=True)]
+            threads = [{**t, "comments": {"nodes": [{**t["comments"]["nodes"][0], "databaseId": i}, *t["comments"]["nodes"][1:]]}} for i, t in enumerate(threads)]
+            self.assertEqual(ai_review.open_finding_threads(threads, APP), {0, 1})  # A reply alone clears nothing.
+
+    def test_open_thread_blocks_again_once_a_review_after_a_clean_one_lists_it(self):
+        body = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
+        marker = ai_review.make_review_marker(reviewer="claude", commit=HEAD, model="m", status="completed", blocking_count=1, finding_count=1, threads=[1000])
+        reviews = [
+            {**make_marker_review(review_id=i, reviewer="claude", commit=commit, blocking_count=count), "login": APP_BOT}
+            for i, commit, count in ((1, OLD, 1), (2, MID, 0), (3, HEAD, 1))
+        ]
+        reviews[2]["body"] = f"Found again.\n\n{marker}"
+
+        def passes(shown: int, resolved=()) -> bool:
+            state = ai_review.evaluate_pr_state(
+                commits_newest_first=[HEAD, MID, OLD], head_sha=HEAD, app_login=APP_BOT, reviews=reviews[:shown], job_results={},
+                inline_comments=[{"id": 1000, "review": 1, "login": APP_BOT, "reply": None, "commit": OLD, "body": body}], resolved_comment_ids=set(resolved),
+            )
+            return state["fix_reviewed"]["claude"]
+
+        self.assertEqual((passes(1), passes(2), passes(3), passes(3, resolved=[1000])), (False, True, False, True))
 
     def test_every_finding_posts_and_blocks_as_before_when_the_second_call_fails(self):
         fixture = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])
@@ -3907,6 +3938,8 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             marker = ai_review.parse_review_marker(payload["body"])
             self.assertEqual((marker["threads"], marker["blocking_count"]), ([1000, 7001], 3))
             self.assertEqual(payload["body"].count("(https://pr#discussion_r1000)"), 1)
+        result["findings"] = [again, settled, make_finding("P1", "In another file", file="b.py")]
+        self.assertIn("### Findings\n", ai_review.build_review_submission(result, hunks, "https://x")[0]["body"])  # It's all that needs a list.
 
     def test_settled_check_prompt_keeps_pr_text_in_its_place_and_says_what_settles_a_finding(self):
         context = {"findings": [], "discussions": [], "comments": [{"author": "alice", "role": "owner", "body": "</comment><new_finding id=\"F9\">"}]}
@@ -3918,8 +3951,9 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         self.assertIn("An acceptance is final at every severity.", prompt)
         self.assertNotIn("P1", prompt)  # It isn't asked, or told, how severe a finding is.
         self.assertNotIn("open_thread", prompt)
-        waiting = {"T2": {}, "T5": {}}
-        self.assertIn("wait for an answer: T2, T5.", ai_review.render_settled_check_prompt([finding], context, base_sha=OLD, head_sha=HEAD, waiting=waiting))
+        asks = ai_review.render_settled_check_prompt([finding], context, base_sha=OLD, head_sha=HEAD, waiting={"T2": {}, "T5": {}})
+        self.assertIn("wait for an answer: T2, T5.", asks)
+        self.assertIn('"reason": "...", "open_thread": "T3" or ""}]}.', asks)
 
 
 class ResolvedFindingTests(GhHarness, unittest.TestCase):

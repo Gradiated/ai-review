@@ -3441,7 +3441,8 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             "This is not accepted.", "We can't leave this as is.", "I can’t leave it as is.", "This isn't out of scope.", "We're not accepting this risk.",
             "This was never by design.", "Nobody decided that.", "It's no longer out of scope.", "There's no trade-off here.", "Fix it instead of leaving it as is.",
             "We can't\njust leave\nthis as is.", "Accepting this risk is not something I'd do.", "Accepting this risk isn't OK.", "Leaving this as is is wrong.",
-            "Is this out of scope?", "The API accepts both.", "This risks data loss.",
+            "I'm keeping this open until the owner has decided.", "Whether this is out of scope is up to Sam.", "This is still to be decided.",
+            "If we leave this as is, sends get duplicated.", "Is this out of scope?", "The API accepts both.", "This risks data loss.",
         )
         notes = "Notes. " * 60
         for text in turned_down:
@@ -3552,6 +3553,7 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             # The sentences around it can hold it back.
             "We could track this in a follow-up ticket. Leaving it open until somebody agrees to that.",
             "This is the one thing that we can't do here. Accept the risk and move on.",
+            "I don't agree to any of this yet.\n\n> Could this wait?\n> It isn't urgent.\n\nDeferring this to a follow-up.",
         ]
         for sentence in sentences:
             for before in (notes, notes[:182], "", f"{notes}Fixed.\n\n> {notes}\n\n", f"> {notes}\n\n"):

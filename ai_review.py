@@ -128,8 +128,8 @@ DECISION_RE = re.compile(
     re.IGNORECASE,
 )
 # The words that make a sentence an acceptance when Claude's findings are checked against the discussion. The README
-# gives people examples, so keep the two in step. Stricter than DECISION_RE: ordinary text about code also uses words
-# such as "accepts", "risks" or "tracked".
+# gives people examples, so keep the two in step. Not DECISION_RE, which only picks what to keep of a long discussion:
+# ordinary text about code also uses words such as "accepts", "risks" or "tracked".
 ACCEPTANCE_RE = re.compile(
     r"\b(?:accept(?:ed|ing)|(?:we|I) accept|(?:won['’]?t|will not|not (?:going to|gonna|worth)) ?fix(?:ing)?|not fixing|"
     r"ignor(?:e|ing) (?:this|it)|le(?:ft|ave|aving)(?: this| it)? as[- ]is|out of scope|by design|by decision|decided|"
@@ -137,10 +137,11 @@ ACCEPTANCE_RE = re.compile(
     r"follow[- ]?ups?|separate PR|later PR)\b",
     re.IGNORECASE,
 )
-# What turns those words down in the same clause: before them ("can't leave this as is") or after ("accepting this isn't OK").
+# What turns those words down or leaves them open in the same clause: before them ("can't leave this as is", "until that's
+# decided") or after ("accepting this isn't OK").
 CLAUSE_START_RE = re.compile(r"[,;:()–—]|\s-\s|\b(?:so|but|because|since)\b", re.IGNORECASE)
 REFUSED_BEFORE_RE = re.compile(
-    r"\b(?:not|cannot|never|nobody|no one|without|rather than|instead of)\b|n['’]t\b|\bno(?:\s+\w+){0,2}\s*\Z", re.IGNORECASE
+    r"\b(?:not|cannot|never|nobody|no one|without|rather than|instead of|until|unless|once|whether|if|to be)\b|n['’]t\b|\bno(?:\s+\w+){0,2}\s*\Z", re.IGNORECASE
 )
 REFUSED_AFTER_RE = re.compile(
     r"(?:\s+\w+){0,4}\s+(?:is|are|was|would be)(?:n['’]t|\s+(?:not|never|no|wrong|unacceptable|out of the question))\b", re.IGNORECASE
@@ -791,6 +792,8 @@ def _sentence_breaks(text: str) -> tuple[list[int], list[int]]:
 
     starts = [0, *(match.end() for match in SENTENCE_START_RE.finditer(text) if own(match))]
     for _, end in quotes:
+        if text[end:].lstrip().startswith(">"):
+            continue  # The quote goes on.
         before = QUOTED_LINE_RE.sub("", text[:end]).rstrip()
         if not before or re.search(rf"{FULL_STOP}\Z", before):
             starts.append(end)

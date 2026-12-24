@@ -3806,6 +3806,26 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
             ):
                 self.assertEqual(result["gate_after"]({"id": 8001, "reply": 1000, "body": body}), gate)
 
+    def test_force_push_that_drops_a_re_checks_commit_only_matters_to_a_finding_raised_again(self):
+        """Its own review keeps the withdrawal, as before."""
+        body = ai_review.format_finding_markdown("claude", make_finding("P1", "Null deref"))
+        check = {"original_severity": "P1", "verdict": "withdraw", "severity": "P1", "reply": "Fixed.", "seen": 1001}
+        withdrawn = ai_review.format_thread_reply(reviewer="claude", model="m", commit=FOREIGN, check=check)
+        comments = [
+            {"id": 1000, "review": 1, "login": APP_BOT, "reply": None, "commit": MID, "body": body},
+            {"id": 1002, "review": 9, "login": APP_BOT, "reply": 1000, "commit": FOREIGN, "body": withdrawn},
+        ]
+        again = ai_review.make_review_marker(reviewer="claude", commit=HEAD, model="m", status="completed", blocking_count=1, finding_count=1, threads=[1000])
+        reviews = [
+            {**make_marker_review(review_id=1, reviewer="claude", commit=MID, blocking_count=1), "login": APP_BOT},
+            {"id": 2, "login": APP_BOT, "state": "COMMENTED", "body": again},
+        ]
+        for shown, commits, passes in ((1, [MID, OLD], True), (2, [HEAD, MID, OLD], False)):
+            state = ai_review.evaluate_pr_state(
+                commits_newest_first=commits, head_sha=commits[0], app_login=APP_BOT, reviews=reviews[:shown], inline_comments=comments, job_results={}
+            )
+            self.assertEqual(state["fix_reviewed"]["claude"], passes)
+
     def test_every_finding_posts_and_blocks_as_before_when_the_second_call_fails(self):
         fixture = self._fixture([("alice", "User", "MEMBER", self.ACCEPTS)])
         unchecked = self._unchecked()

@@ -836,7 +836,7 @@ def _is_decision(post: dict[str, str]) -> bool:
 
 
 def _cut_post(post: dict[str, Any], cut: int) -> dict[str, Any]:
-    """A post cut to about its first `cut` characters, at the end of a sentence, and marked `cut`.
+    """A post cut to its first `cut` characters, at the end of a sentence if one ends there, and marked `cut`.
 
     One by someone who can make a decision is left as it is if it may hold one, since any other part of it could
     hold that decision back ("Deferring this. It needs a migration. Not agreed yet, so keep this open.").
@@ -1820,8 +1820,9 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     The model only finds the acceptance: the words it copied must be in the item it named, in a post
     by the person it named, who must be able to decide. Then it's final, whatever else the model says.
     The quoted sentence must also use the words of an acceptance, since a reply or the description often just says
-    what the change does. Where a re-check has recorded the acceptance, any words will do. A thread that people
-    started settles nothing unless all of it is shown, since what was accepted there may not be seen.
+    what the change does. Where a re-check has recorded the acceptance, any words will do. Otherwise a thread in
+    which a person's post is cut settles nothing, and neither does one that people started and that is shown without
+    all its posts: what was accepted there may not be seen.
     Nothing else settles a finding. An explanation or a claimed fix is for a re-check to judge, which
     may be running in this same job and disagree.
     """
@@ -1839,9 +1840,14 @@ def settle_findings(data: Any, findings: list[dict[str, Any]], context: dict[str
     if not any(f"F{i}" in by_finding for i in range(1, len(findings) + 1)):
         raise ReviewParseError("The check against the discussion named none of the findings.")
     items = discussion_posts(context)
-    discussions = enumerate(context.get("discussions") or [], 1)
-    unclear = {f"H{i}" for i, d in discussions if d.get("incomplete") or any(post.get("cut") for post in d["comments"])}
-    recorded = {f"T{i}" for i, f in enumerate(context.get("findings") or [], 1) if f.get("accepted")}
+    findings_shown, discussions = context.get("findings") or [], context.get("discussions") or []
+    recorded = {f"T{i}" for i, f in enumerate(findings_shown, 1) if f.get("accepted")}
+    threads = [(f"T{i}", f, f.get("replies") or []) for i, f in enumerate(findings_shown, 1) if not f.get("accepted")]
+    threads += [(f"H{i}", d, d.get("comments") or []) for i, d in enumerate(discussions, 1)]
+    unclear = {
+        item for item, thread, posts in threads
+        if thread.get("incomplete") or any(post.get("cut") and post.get("role") != "AI reviewer" for post in posts)
+    }
     settled: dict[int, dict[str, Any]] = {}
     for position in range(len(findings)):
         matches = by_finding.get(f"F{position + 1}") or []

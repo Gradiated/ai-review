@@ -3432,6 +3432,33 @@ class SettledFindingTests(GhHarness, unittest.TestCase):
         fixture = self._fixture([("someone", "User", "NONE", "Let's skip this one."), skips, recheck(accepted=True)], roles={"someone": "read"})
         self.assertEqual(self._push(fixture, [answers])["gate"], "failure")
 
+    def test_acceptance_after_a_reply_that_is_shown_cut_settles_nothing(self):
+        asks = f"It does crash. {'Filler. ' * 60}Unrelated: should I rename this?"
+        crowd = [
+            make_thread(ai_review.format_finding_markdown("codex", make_finding("P1", f"Other {i}", body="x" * 1100)), first_id=5000 + 10 * i, line=i + 50, path="b.py")
+            for i in range(80)
+        ]
+        refuses = ("alice", "User", "MEMBER", "Won't fix.")
+
+        def recheck(**outcome) -> tuple:
+            check = {"original_severity": "P1", "severity": "P1", "seen": 1002, **outcome}
+            return (APP, "Bot", "NONE", ai_review.format_thread_reply(reviewer="claude", model="m", commit=MID, check=check))
+
+        recorded = recheck(verdict="withdraw", reply="OK.", accepted=True)
+        answers = {"findings": [self._answer(f"F{i}", quote="Won't fix") for i in (1, 2)]}
+        for name, replies, others, gate in (
+            ("shown whole", [asks], [], "success"),
+            ("shortened to fit", [asks], crowd, "failure"),
+            ("over the length limit", [f"{asks} {'Filler. ' * 200}"], [], "failure"),
+            ("shortened, and a re-check recorded it", [asks, recorded], crowd, "success"),
+            ("over the length limit, and a re-check recorded it", [f"{asks} {'Filler. ' * 200}", recorded], [], "success"),
+            ("only the bot's own answer is shortened", ["Hm.", recheck(verdict="keep", reply="It crashes. " * 60)], crowd, "success"),
+        ):
+            with self.subTest(name):
+                fixture = self._fixture([("sam", "User", "MEMBER", replies[0]), refuses, *replies[1:]])
+                fixture["threads"] += others
+                self.assertEqual(self._push(fixture, [answers])["gate"], gate)
+
     def test_recorded_acceptance_in_other_words_stands_on_a_long_discussion(self):
         skips = f"Let's skip this one. {'Filler. ' * 60}"
         crowd = [

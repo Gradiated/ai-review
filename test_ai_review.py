@@ -319,6 +319,26 @@ class ParserTests(unittest.TestCase):
         clean_array = json.dumps({"is_error": False, "subtype": "success", "result": "```json\n[]\n```"})
         self.assertEqual(ai_review.parse_claude_output(clean_array)["findings"], [])
 
+    def test_claude_clean_verdict_must_stand_alone(self):
+        for text in ("No actionable findings.", "I found nothing to flag.", "No bugs found!", '{"findings": []}'):
+            with self.subTest(text):
+                self.assertEqual(ai_review.parse_claude_output(json.dumps({"result": text}))["findings"], [])
+
+        for text in (
+            "No issues in the UI, but [P1] login fails.",
+            "Could not read the diff. Example: []",
+            'Lost data.\n```json\n[]\n```',
+            '[{"title":"broken", "tags":[]}]',
+            '{"findings": [], "error":"failed"}',
+            '[{"summary":""}]',
+            '[{"summary":"bug"}]\n[]',
+            "Unrecognized PRIVATE output",
+        ):
+            with self.subTest(text):
+                with self.assertRaises(ai_review.ClaudeFormatError) as error:
+                    ai_review.parse_claude_output(json.dumps({"result": text}))
+                self.assertNotIn("PRIVATE", str(error.exception))
+
     def test_parse_claude_errors_raise(self):
         for bad in (
             "",
@@ -3335,6 +3355,37 @@ class RealClaudeCliTests(unittest.TestCase):
         for name in ('"failure_scenario"', "`important`", "`pre_existing`", "`nit`"):
             self.assertIn(name, prompt)
         self.assertEqual([(f["file"], f["severity"]) for f in result["findings"]], [("app.py", "P1")])
+
+    def test_slow_unrecognized_review_retries_once_on_the_same_range(self):
+        for reply, status in (
+            ("[]", "completed"),
+            ('[{"summary":"Login fails","severity":"important"}]', "completed"),
+            ("No issues found.", "failed"),
+            ("PRIVATE ambiguous verdict", "failed"),
+        ):
+            with self.subTest(reply), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                base, head = two_commit_repo(repo)
+                server = self._stub("PRIVATE first response", reply)
+                output = Path(tmp) / "result.json"
+                env = {"INTERNAL_AI_GATEWAY_API_KEY": "stub", "INTERNAL_AI_GATEWAY_BASE_URL": server.url, "AI_REVIEW_CONTEXT": ""}
+                clock = mock.Mock(monotonic=mock.Mock(side_effect=itertools.count(0, 180)))
+                with mock.patch.dict(os.environ, env), mock.patch.object(ai_review, "time", clock), mock.patch("builtins.print") as log:
+                    code = ai_review.main([
+                        "run-reviewer", "--reviewer", "claude", "--checkout", str(repo), "--base-sha", base,
+                        "--head-sha", head, "--output", str(output), "--diff-lines", f"{tmp}/diff.json",
+                    ])
+                self.assertEqual(code, int(status == "failed"))
+                result = json.loads(output.read_text())
+                self.assertEqual(result["status"], status)
+                self.assertNotIn("PRIVATE", str(log.call_args_list) + output.read_text())
+                first, retry = map(self._prompt, server.requests)
+                for prompt in (first, retry):
+                    self.assertIn(f"{base}...{head}", prompt)
+                self.assertIn("Return only a JSON array", retry)
+                self.assertNotIn("PRIVATE", retry)
+                if "Login fails" in reply:
+                    self.assertEqual(result["findings"][0]["severity"], "P1")
 
     def test_recheck_request_has_the_finding_the_replies_and_the_severity_rules(self):
         item = {

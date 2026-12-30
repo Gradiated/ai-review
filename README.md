@@ -265,6 +265,12 @@ jobs:
 
 ## Behavior
 
+### Claude review output
+
+The runner accepts a JSON findings array or an explicit standalone clean verdict. If Claude finishes but the verdict is unclear, the runner requests one fresh review of the same Git range, even if the first call took longer than 45 seconds. The retry uses a direct, read-only Claude prompt because `/code-review` runs in a separate agent with its own output instructions. It must return a JSON array. Only an empty array clears the retry without findings.
+
+The runner makes at most two attempts. If the second response is still unclear, the review fails. Format errors report the shape and character count without quoting the response.
+
 ### Claude severity guide
 
 Claude follows this guide when it re-checks a finding someone replied to. It defaults to approval. For a blocker, it identifies the changed code, the supported input or configuration that reaches it and the serious consequence of shipping. A direct code trace is enough.

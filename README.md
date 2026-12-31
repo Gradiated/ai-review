@@ -267,9 +267,9 @@ jobs:
 
 ### Claude review output
 
-The runner accepts a JSON findings array or an explicit standalone clean verdict. If Claude finishes but the verdict is unclear, the runner requests one fresh review of the same Git range, even if the first call took longer than 45 seconds. The retry uses a direct, read-only Claude prompt because `/code-review` runs in a separate agent with its own output instructions. It must return a JSON array. Only an empty array clears the retry without findings.
+The runner accepts a JSON findings array, which can have text around it, or an explicit standalone clean verdict. An empty array with an explanation is not a clean verdict, because the text could name a problem that the array leaves out.
 
-The runner makes at most two attempts. If the second response is still unclear, the review fails. Format errors report the shape and character count without quoting the response.
+If the runner can't read a reply, a second Claude call reads it and submits its verdict as structured output (`--json-schema`). That call has no code tools and doesn't review anything itself, because a quick second review could miss what `/code-review` found. It submits every problem the reply reports, and whether the reply is the whole verdict of a finished review. The review fails if it isn't, or if the call submits no verdict. Format errors report the shape and character count without quoting the reply.
 
 If Claude's API call fails, the runner runs the same review once more. If that fails too, the error names only the HTTP status or connection error, because the rest of the message can hold internal addresses. `503 auth_unavailable` means the gateway has no usable Claude account, so that review fails without a second attempt. If it continues, someone has to sign in to the gateway again.
 

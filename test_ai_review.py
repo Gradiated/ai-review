@@ -332,6 +332,7 @@ class ParserTests(unittest.TestCase):
             '{"findings": [], "error":"failed"}',
             '[{"summary":""}]',
             '[{"summary":"bug"}]\n[]',
+            '[{"summary":"cut off"}, {"summ',
             "Unrecognized PRIVATE output",
         ):
             with self.subTest(text):
@@ -345,12 +346,43 @@ class ParserTests(unittest.TestCase):
             "not json",
             json.dumps({"is_error": True, "subtype": "error", "result": "boom"}),
             json.dumps({"is_error": False, "subtype": "error_max_turns", "result": "partial"}),
+            json.dumps({"is_error": False, "subtype": "success", "result": ""}),
             json.dumps({"is_error": False, "subtype": "success", "result": "Authentication failed"}),
             json.dumps({"is_error": False, "subtype": "success", "result": "Random text with no verdict"}),
         ):
             with self.subTest(bad=bad[:40]):
                 with self.assertRaises(ai_review.ReviewParseError):
                     ai_review.parse_claude_output(bad)
+
+    def test_claude_api_failure_names_only_its_codes(self):
+        # What Claude Code 2.1.337 returns, as a successful reply, when `/code-review` gets each of these from the API.
+        private = "check your inference gateway (100.64.0.1:8317)."
+        for text, codes in (
+            (f"API Error: 503 auth_unavailable: no auth available (providers=claude). {private}", "503 auth_unavailable"),
+            (f"API Error: 500 Internal server error. {private}", "500"),
+            (f"API Error: 529 Overloaded. {private}", "529"),
+            ("API Error: Request rejected (429) · usage limit reached", "429"),
+            ("API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)", "ECONNREFUSED"),
+            ("Failed to authenticate. API Error: 403 not allowed", "403"),
+            ("Invalid API key · Fix external API key", "Invalid API key"),
+            # Nothing else that looks like a code gets through.
+            ("API Error: 503 check internal_host (100.64.0.1:443)", "503"),
+            ("API Error: 400 the prompt exceeds 500 tokens", "400"),
+            ("API Error: lookup of internal_host failed", "no error code"),
+        ):
+            for is_error in (False, True):
+                with self.subTest(text, is_error=is_error):
+                    with self.assertRaises(ai_review.ClaudeApiError) as error:
+                        ai_review.parse_claude_output(json.dumps({"is_error": is_error, "subtype": "success", "result": text}))
+                    message = str(error.exception)
+                    self.assertIn(f"Claude's API call failed ({codes}).", message)
+                    self.assertNotRegex(message, "100.64.0.1|internal_host")
+                    self.assertEqual("sign in to it again" in message, "auth_unavailable" in text)
+
+    def test_claude_finding_about_an_api_error_is_still_a_finding(self):
+        finding = {"summary": "API Error: 503 is never retried.", "severity": "important", "file": "app.py", "line": 1}
+        parsed = ai_review.parse_claude_output(json.dumps({"result": json.dumps([finding])}))
+        self.assertEqual([f["severity"] for f in parsed["findings"]], ["P1"])
 
     def test_parse_codex_findings_and_paths(self):
         raw = (
@@ -3271,11 +3303,18 @@ def pinned_claude_version() -> str:
 
 
 class StubApi(http.server.BaseHTTPRequestHandler):
-    """Messages API that records each request and streams back the next of `server.replies`."""
+    """Messages API that records each request and streams back the next of `server.replies`. A dict is sent as a 503."""
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(request)
+        reply = self.server.replies.pop(0)
+        if isinstance(reply, dict):
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+            return
         usage = {"input_tokens": 1, "output_tokens": 1}
         message = {"id": "msg_1", "type": "message", "role": "assistant", "model": request["model"], "content": [], "usage": usage}
         self.send_response(200)
@@ -3284,7 +3323,7 @@ class StubApi(http.server.BaseHTTPRequestHandler):
         for event in (
             {"type": "message_start", "message": message},
             {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": self.server.replies.pop(0)}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}},
             {"type": "content_block_stop", "index": 0},
             {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
             {"type": "message_stop"},
@@ -3316,7 +3355,7 @@ class RealClaudeCliTests(unittest.TestCase):
                 raise AssertionError(problem)
             raise unittest.SkipTest(problem)
 
-    def _stub(self, *replies: str):
+    def _stub(self, *replies: str | dict):
         """Serve these replies, one per request, to the CLI calls ai_review makes. Returns the server."""
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubApi)
         self.addCleanup(server.server_close)
@@ -3325,8 +3364,10 @@ class RealClaudeCliTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         server.url = f"http://127.0.0.1:{server.server_port}"
         # The CLI also contacts api.anthropic.com, whatever its base URL. As its proxy, the stub refuses that.
+        # Without a limit, the CLI spends minutes retrying a failed request.
         claude_env = ai_review._claude_env
-        proxied = mock.patch.object(ai_review, "_claude_env", lambda *args: {**claude_env(*args), "HTTPS_PROXY": server.url})
+        extra = {"HTTPS_PROXY": server.url, "CLAUDE_CODE_MAX_RETRIES": "0"}
+        proxied = mock.patch.object(ai_review, "_claude_env", lambda *args: {**claude_env(*args), **extra})
         proxied.start()
         self.addCleanup(proxied.stop)
         return server
@@ -3386,6 +3427,39 @@ class RealClaudeCliTests(unittest.TestCase):
                 self.assertNotIn("PRIVATE", retry)
                 if "Login fails" in reply:
                     self.assertEqual(result["findings"][0]["severity"], "P1")
+
+    def test_api_failure_is_named_and_retried_unless_nobody_is_signed_in(self):
+        def refusal(message):
+            return {"type": "error", "error": {"type": "api_error", "message": message}}
+
+        signed_out, overloaded = refusal("auth_unavailable: no auth available (PRIVATE)"), refusal("PRIVATE overload")
+        for replies, error in (
+            ([signed_out], "Claude's API call failed (503 auth_unavailable)."),
+            ([overloaded, overloaded], "Claude's API call failed (503)."),
+            ([overloaded, "[]"], None),
+        ):
+            with self.subTest(error), tempfile.TemporaryDirectory() as tmp:
+                base, head = two_commit_repo(Path(tmp) / "repo")
+                server = self._stub(*replies)
+                output = Path(tmp) / "result.json"
+                env = {"INTERNAL_AI_GATEWAY_API_KEY": "stub", "INTERNAL_AI_GATEWAY_BASE_URL": server.url, "AI_REVIEW_CONTEXT": ""}
+                clock = mock.Mock(monotonic=mock.Mock(side_effect=itertools.count(0, 180)))
+                with mock.patch.dict(os.environ, env), mock.patch.object(ai_review, "time", clock), mock.patch("builtins.print") as log:
+                    code = ai_review.main([
+                        "run-reviewer", "--reviewer", "claude", "--checkout", f"{tmp}/repo", "--base-sha", base,
+                        "--head-sha", head, "--output", str(output), "--diff-lines", f"{tmp}/diff.json",
+                    ])
+                result = json.loads(output.read_text())
+                self.assertEqual((code, result["status"]), (1, "failed") if error else (0, "completed"))
+                self.assertEqual(result["findings"], [])
+                self.assertIn(error or "None", str(result["error"]))
+                self.assertEqual(len(server.requests), len(replies))
+                for request in server.requests:  # Both attempts are the full review, not the request for plain JSON.
+                    self.assertNotIn("Return only a JSON array", self._prompt(request))
+                for private in ("PRIVATE", server.url.removeprefix("http://")):
+                    self.assertNotIn(private, str(log.call_args_list) + output.read_text())
+        with self.assertRaisesRegex(ai_review.ClaudeSignInError, r"\(503 auth_unavailable\)"):
+            self._call(ai_review._run_claude_thread_check, signed_out, prompt="Is it fixed?")
 
     def test_recheck_request_has_the_finding_the_replies_and_the_severity_rules(self):
         item = {

@@ -271,6 +271,8 @@ The runner accepts a JSON findings array or an explicit standalone clean verdict
 
 The runner makes at most two attempts. If the second response is still unclear, the review fails. Format errors report the shape and character count without quoting the response.
 
+If Claude's API call fails, the runner runs the same review once more. If that fails too, the error names only the HTTP status or connection error, because the rest of the message can hold internal addresses. `503 auth_unavailable` means the gateway has no usable Claude account, so that review fails without a second attempt. If it continues, someone has to sign in to the gateway again.
+
 ### Claude severity guide
 
 Claude follows this guide when it re-checks a finding someone replied to. It defaults to approval. For a blocker, it identifies the changed code, the supported input or configuration that reaches it and the serious consequence of shipping. A direct code trace is enough.

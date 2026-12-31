@@ -340,7 +340,7 @@ class ParserTests(unittest.TestCase):
                     ai_review.parse_claude_output(json.dumps({"result": text}))
                 self.assertNotIn("PRIVATE", str(error.exception))
 
-    def test_claude_can_explain_its_findings_but_not_an_empty_list(self):
+    def test_text_around_claude_findings_is_accepted_only_if_they_block(self):
         def block(findings):
             return f"```json\n{json.dumps(findings, indent=2)}\n```"
 
@@ -353,6 +353,8 @@ class ParserTests(unittest.TestCase):
             "I found no bugs.\n\n" + block([]) + "\n\nI couldn't open two of the files.",
             block([]) + "\n\nLogin fails for every user.",
             block([finding]) + "\n\n" + block([]),
+            block([{**finding, "severity": "nit"}]) + "\n\nLogin fails too. I left it out of the list.",
+            "I couldn't open two of the files.\n\n" + block([{**finding, "severity": "pre_existing"}]),
         ):
             with self.subTest(text), self.assertRaises(ai_review.ClaudeFormatError):
                 ai_review.parse_claude_output(json.dumps({"result": text}))
@@ -3509,6 +3511,7 @@ class RealClaudeCliTests(unittest.TestCase):
             ([{"findings": "PRIVATE"}, clean], "completed"),  # The CLI refuses a verdict that doesn't fit, and asks again.
             ([{"completed": False, "findings": []}], "failed"),
             (["[]", "No issues found."], "failed"),  # The CLI asks again for a verdict, but none is submitted.
+            ([{**clean, "PRIVATE": True}] * 5, "failed"),  # The CLI gives up, and its error names what it refused.
         ):
             with self.subTest(replies), tempfile.TemporaryDirectory() as tmp:
                 repo = Path(tmp) / "repo"
@@ -3531,7 +3534,7 @@ class RealClaudeCliTests(unittest.TestCase):
                 result = json.loads(output.read_text())
                 self.assertEqual(result["status"], status)
                 self.assertEqual([f["severity"] for f in result["findings"]], ["P1"] if replies == [blocked] else [])
-                self.assertEqual(server.replies, [])
+                self.assertEqual((server.replies, len(server.requests)), ([], 1 + len(replies)))
                 # Not in the log or the command either, which a timeout's error quotes.
                 self.assertNotIn("PRIVATE", str(log.call_args_list) + output.read_text() + str([call.args for call in run.call_args_list]))
                 review, reading = server.requests[:2]

@@ -313,8 +313,15 @@ def _raise_claude_exit(proc: subprocess.CompletedProcess) -> None:
         envelope = None
     if isinstance(envelope, dict):
         _raise_claude_api_error(envelope.get("result"))
+        if str(envelope.get("subtype")).startswith("error_"):  # The rest can quote a verdict that the CLI refused.
+            raise RuntimeError(f"claude exited with code {proc.returncode}: {envelope['subtype']}")
     detail = _without_addresses(proc.stderr or proc.stdout or "").strip()[-800:]
     raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")
+
+
+def _claude_severity(finding: dict[str, Any]) -> str:
+    # Fail closed on unknown severities.
+    return CLAUDE_SEVERITY_MAP.get(str(finding.get("severity") or "").strip().lower(), "P1")
 
 
 def _are_claude_findings(data: Any) -> bool:
@@ -343,9 +350,12 @@ def _claude_findings(text: str) -> list[dict[str, Any]]:
 
     if isinstance(data, dict) and set(data) == {"findings"}:
         data = data["findings"]
-    # Text around findings is commentary. Around an empty list, it could be a problem that Claude left out of the list.
-    if _are_claude_findings(data) and (data or not prose or CLAUDE_CLEAN_RE.fullmatch(prose)):
-        return data
+    if _are_claude_findings(data):
+        # Text around the list could name a blocker that the list leaves out, or files that weren't reviewed. That can't
+        # clear a review that blocks anyway.
+        blocks = any(_claude_severity(item) in BLOCKING_SEVERITIES for item in data)
+        if blocks or not prose or CLAUDE_CLEAN_RE.fullmatch(prose):
+            return data
 
     if CLAUDE_REFUSAL_RE.search(text):
         raise ReviewParseError("Claude could not complete review.")
@@ -398,7 +408,7 @@ def parse_claude_output(raw_stdout: str, repo_root: str = "", *, submitted: bool
     findings: list[dict[str, Any]] = []
     for item in findings_raw:
         raw_sev = str(item.get("severity") or "").strip().lower()
-        severity = CLAUDE_SEVERITY_MAP.get(raw_sev, "P1")  # Fail closed on unknown severities.
+        severity = _claude_severity(item)
         file_path = normalize_path(str(item.get("file") or ""), repo_root=repo_root)
         try:
             line = int(item.get("line") or 0)

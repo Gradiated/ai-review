@@ -2667,6 +2667,10 @@ CLAUDE_READ_ONLY_TOOLS = (
 )
 
 
+# The home folder is empty, so every review runs with the CLI's defaults, whatever settings its checkout has.
+CLAUDE_SETTINGS = ("--setting-sources", "user")
+
+
 def _claude_env(home: str, gateway_url: str, api_key: str) -> dict[str, str]:
     # Minimal isolated environment: no GitHub tokens or app private keys.
     return {
@@ -2829,6 +2833,7 @@ def _run_claude(
         "--output-format",
         "json",
         "--no-session-persistence",
+        *CLAUDE_SETTINGS,
         "--permission-mode",
         "dontAsk",
         "--tools",
@@ -2913,6 +2918,7 @@ def _run_claude_thread_check(
         "--output-format",
         "json",
         "--no-session-persistence",
+        *CLAUDE_SETTINGS,
         "--permission-mode",
         "dontAsk",
         "--tools",

@@ -85,7 +85,7 @@ CLAUDE_API_ERROR_RE = re.compile(
     r"(?:(?P<status>[45]\d\d\b(?: auth_unavailable\b)?)|Request rejected \((?P<rejected>[45]\d\d)\)|.*\((?P<errno>E[A-Z]+)\))?"
     r"|(?P<key>Invalid API key) ·"
 )
-IP_ADDRESS_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?")
+IP_ADDRESS_RE = re.compile(r"(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)(?::\d+)?")  # In JSON, one can follow the "n" of "\n".
 CODEX_CLEAN_RE = re.compile(
     r"(?:patch is correct|"
     r"no (?:major |blocking |genuine |actionable |significant |critical )?"
@@ -281,7 +281,7 @@ def _without_addresses(error: object) -> str:
     """An error's text without IP addresses or the gateway's host, since PRs and their logs can be public."""
     text = IP_ADDRESS_RE.sub("<address>", str(error))
     host = urlsplit(os.environ.get("INTERNAL_AI_GATEWAY_BASE_URL") or "").hostname
-    return text.replace(host, "<address>") if host else text
+    return re.sub(re.escape(host), "<address>", text, flags=re.IGNORECASE) if host else text
 
 
 def _raise_claude_api_error(text: Any) -> None:

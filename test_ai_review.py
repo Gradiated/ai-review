@@ -3232,8 +3232,8 @@ class PrivateAddressTests(unittest.TestCase):
     """A failed run posts its error on the PR and logs it. In a public repo, anyone can read both."""
 
     def test_no_failure_shows_the_gateways_address(self):
-        ip, host = "100.64.0.1:8317", "gateway.internal.test"
-        said = f"Please run /login · check your inference gateway (http://{ip} or {host}). "  # Not a wording we recognize.
+        ip, host = "100.64.0.1:8317", "Gateway.internal.test"
+        said = f"Please run /login · check your inference gateway:\n{ip} or {host}. "  # Not a wording we recognize.
         cut = f"{ip} " + "x" * 787  # The last 800 characters start inside the address.
         reply = json.dumps({"is_error": True, "subtype": "success", "result": said})
 
@@ -3276,7 +3276,7 @@ class PrivateAddressTests(unittest.TestCase):
                         self.assertEqual(ai_review.main(args), 1)
                     shown = Path(tmp, "result.json").read_text() + str(log.call_args_list)
                     self.assertIn("ress>", shown)  # The cut can shorten "<address>" too.
-                    self.assertIsNone(re.search(r"64\.0\.1|gateway\.internal", shown))
+                    self.assertIsNone(re.search(r"64\.0\.1|gateway\.internal", shown, re.IGNORECASE))
 
     def test_discussion_check_failure_logs_no_address(self):
         finding = make_finding("P1", "Null deref")

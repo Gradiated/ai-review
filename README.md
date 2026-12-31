@@ -267,13 +267,13 @@ jobs:
 
 ### Claude review output
 
-The runner accepts a JSON findings array or an explicit standalone clean verdict. Text before the findings is fine. Text after them, or with an empty array, could name a problem that the array leaves out, or files that weren't reviewed.
+The runner accepts a JSON findings array or an explicit standalone clean verdict. Text before findings in a code block is fine. Text after them, or with an empty array, could name a problem that the array leaves out, or files that weren't reviewed.
 
 If the first attempt gives any other reply, a second Claude call reads it and submits its verdict as structured output (`--json-schema`). That call has no code tools and doesn't review anything itself, because a quick second review could miss what `/code-review` found. It submits every problem the reply reports, and whether the reply is the whole verdict of a finished review. The review fails if it isn't, or if the call fails or submits no verdict. A reply that says the review couldn't run fails without that call. Format errors report the shape and character count without quoting the reply.
 
 If Claude's API call fails on the first attempt, the runner runs the same review once more. If that fails too, the error names only the HTTP status or connection error, because the rest of the message can hold internal addresses. `503 auth_unavailable` means the gateway has no usable Claude account, so that review fails without a second attempt. If it continues, someone has to sign in to the gateway again.
 
-Any other failure of a Claude or Codex review keeps its own text, with IP addresses and the gateway's host replaced by `<address>`.
+Any other failure of a Claude or Codex review keeps its own text, with IP addresses and the gateway's host replaced by `<address>`. If the call that reads a reply fails, the error quotes nothing.
 
 ### Claude severity guide
 

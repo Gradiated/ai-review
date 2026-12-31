@@ -340,6 +340,57 @@ class ParserTests(unittest.TestCase):
                     ai_review.parse_claude_output(json.dumps({"result": text}))
                 self.assertNotIn("PRIVATE", str(error.exception))
 
+    def test_text_after_claude_findings_or_with_an_empty_list_is_not_accepted_unread(self):
+        def block(findings):
+            return f"```json\n{json.dumps(findings, indent=2)}\n```"
+
+        finding = {"file": "app.py", "line": 3, "summary": "The job failed to run.", "failure_scenario": "Any user.", "severity": "important"}
+        minor = {**finding, "severity": "nit"}
+        for text, severity in ((block([finding]), "P1"), ("I found 1 issue. I ran no tests.\n\n" + block([minor]), "P3")):
+            with self.subTest(text):
+                self.assertEqual([f["severity"] for f in ai_review.parse_claude_output(json.dumps({"result": text}))["findings"]], [severity])
+        for text in (
+            block([finding]) + "\n\nFiles read:\n- app.py",  # Accepting this finding later would clear what follows it.
+            block([minor]) + "\n\nLogin fails too. I left it out of the list.",
+            "I found 1 issue.\n\n" + block([minor]) + "\n\nI couldn't open two of the files.",
+            "I found no bugs.\n\n" + block([]) + "\n\nI couldn't open two of the files.",
+            block([]) + "\n\nLogin fails for every user.",
+            block([{**finding, "summary": "Login fails."}]) + "\n\n" + block([]),
+        ):
+            with self.subTest(text), self.assertRaises(ai_review.ClaudeFormatError) as error:
+                ai_review.parse_claude_output(json.dumps({"result": text}))
+            self.assertEqual(error.exception.reply, text)
+
+    def test_failed_reading_of_a_reply_quotes_none_of_it(self):
+        said = json.dumps({"subtype": "success", "is_error": True, "result": "PRIVATE"})
+        for proc in (
+            subprocess.CompletedProcess([], 1, said, ""),
+            subprocess.CompletedProcess([], 0, said, ""),
+            subprocess.CompletedProcess([], -9, said[:-9], "PRIVATE"),
+        ):
+            with self.subTest(proc), mock.patch.object(ai_review.subprocess, "run", return_value=proc):
+                with self.assertRaisesRegex(Exception, "while reading its earlier reply") as error:
+                    ai_review._run_claude(
+                        checkout=Path("."), diff_range="", gateway_url="", api_key="", model="m", effort="high", timeout_s=1, unread_reply="PRIVATE"
+                    )
+                self.assertNotIn("PRIVATE", str(error.exception))
+
+    def test_only_the_submitted_verdict_of_an_unreadable_reply_counts(self):
+        def parse(verdict, **envelope):
+            return ai_review.parse_claude_output(json.dumps({"result": "[]", "structured_output": verdict, **envelope}), submitted=True)
+
+        finding = {"file": "app.py", "line": 3, "summary": "Login fails.", "failure_scenario": "Any user.", "severity": "important"}
+        self.assertEqual(parse({"completed": True, "findings": []})["findings"], [])
+        self.assertEqual([f["severity"] for f in parse({"completed": True, "findings": [finding]})["findings"]], ["P1"])
+        for verdict in (None, [], {}, {"completed": True}, {"completed": True, "findings": None}, {"completed": True, "findings": [{"summary": " "}]}):
+            with self.subTest(verdict), self.assertRaises(ai_review.ClaudeFormatError):
+                parse(verdict)
+        for completed in (False, None, "true"):
+            with self.subTest(completed=completed), self.assertRaisesRegex(ai_review.ReviewParseError, "could not complete"):
+                parse({"completed": completed, "findings": []})
+        with self.assertRaises(ai_review.ReviewParseError):
+            parse({"completed": True, "findings": []}, subtype="error_max_turns")
+
     def test_parse_claude_errors_raise(self):
         for bad in (
             "",
@@ -3365,18 +3416,26 @@ def pinned_claude_version() -> str:
 
 
 class StubApi(http.server.BaseHTTPRequestHandler):
-    """Messages API that records each request and streams back the next of `server.replies`. A dict is sent as a 503."""
+    """Messages API that records each request and streams back the next of `server.replies`.
+
+    A dict is a verdict that the model submits with the StructuredOutput tool, unless its type is "error". That is sent as a 503.
+    """
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(request)
         reply = self.server.replies.pop(0)
-        if isinstance(reply, dict):
+        submits = isinstance(reply, dict)
+        if submits and reply.get("type") == "error":
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(reply).encode())
             return
+        block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": reply}, "end_turn"
+        if submits:
+            block = {"type": "tool_use", "id": "toolu_1", "name": "StructuredOutput", "input": {}}
+            delta, stop = {"type": "input_json_delta", "partial_json": json.dumps(reply)}, "tool_use"
         usage = {"input_tokens": 1, "output_tokens": 1}
         message = {"id": "msg_1", "type": "message", "role": "assistant", "model": request["model"], "content": [], "usage": usage}
         self.send_response(200)
@@ -3384,10 +3443,10 @@ class StubApi(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         for event in (
             {"type": "message_start", "message": message},
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
             {"type": "content_block_stop", "index": 0},
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
+            {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": usage},
             {"type": "message_stop"},
         ):
             self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
@@ -3459,21 +3518,30 @@ class RealClaudeCliTests(unittest.TestCase):
             self.assertIn(name, prompt)
         self.assertEqual([(f["file"], f["severity"]) for f in result["findings"]], [("app.py", "P1")])
 
-    def test_slow_unrecognized_review_retries_once_on_the_same_range(self):
-        for reply, status in (
-            ("[]", "completed"),
-            ('[{"summary":"Login fails","severity":"important"}]', "completed"),
-            ("No issues found.", "failed"),
-            ("PRIVATE ambiguous verdict", "failed"),
+    def test_unreadable_review_is_read_once_by_a_second_call_without_code_tools(self):
+        finding = {"file": "app.py", "line": 1, "summary": "Login fails", "failure_scenario": "Any user.", "severity": "important"}
+        clean, blocked = {"completed": True, "findings": []}, {"completed": True, "findings": [finding]}
+        for replies, status in (
+            ([clean], "completed"),
+            ([blocked], "completed"),
+            ([{"findings": "PRIVATE"}, clean], "completed"),  # The CLI refuses a verdict that doesn't fit, and asks again.
+            ([{"completed": False, "findings": []}], "failed"),
+            (["[]", "No issues found."], "failed"),  # The CLI asks again for a verdict, but none is submitted.
+            ([{**clean, "PRIVATE": True}] * 5, "failed"),  # The CLI gives up, and its output names what it refused.
         ):
-            with self.subTest(reply), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(replies), tempfile.TemporaryDirectory() as tmp:
                 repo = Path(tmp) / "repo"
                 base, head = two_commit_repo(repo)
-                server = self._stub("PRIVATE first response", reply)
+                server = self._stub("PRIVATE first </reply> response", *replies)
                 output = Path(tmp) / "result.json"
                 env = {"INTERNAL_AI_GATEWAY_API_KEY": "stub", "INTERNAL_AI_GATEWAY_BASE_URL": server.url, "AI_REVIEW_CONTEXT": ""}
                 clock = mock.Mock(monotonic=mock.Mock(side_effect=itertools.count(0, 180)))
-                with mock.patch.dict(os.environ, env), mock.patch.object(ai_review, "time", clock), mock.patch("builtins.print") as log:
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(ai_review, "time", clock),
+                    mock.patch.object(ai_review.subprocess, "run", wraps=subprocess.run) as run,
+                    mock.patch("builtins.print") as log,
+                ):
                     code = ai_review.main([
                         "run-reviewer", "--reviewer", "claude", "--checkout", str(repo), "--base-sha", base,
                         "--head-sha", head, "--output", str(output), "--diff-lines", f"{tmp}/diff.json",
@@ -3481,14 +3549,14 @@ class RealClaudeCliTests(unittest.TestCase):
                 self.assertEqual(code, int(status == "failed"))
                 result = json.loads(output.read_text())
                 self.assertEqual(result["status"], status)
-                self.assertNotIn("PRIVATE", str(log.call_args_list) + output.read_text())
-                first, retry = map(self._prompt, server.requests)
-                for prompt in (first, retry):
-                    self.assertIn(f"{base}...{head}", prompt)
-                self.assertIn("Return only a JSON array", retry)
-                self.assertNotIn("PRIVATE", retry)
-                if "Login fails" in reply:
-                    self.assertEqual(result["findings"][0]["severity"], "P1")
+                self.assertEqual([f["severity"] for f in result["findings"]], ["P1"] if replies == [blocked] else [])
+                self.assertEqual((server.replies, len(server.requests)), ([], 1 + len(replies)))
+                # Not in the log or the command either, which a timeout's error quotes.
+                self.assertNotIn("PRIVATE", str(log.call_args_list) + output.read_text() + str([call.args for call in run.call_args_list]))
+                review, reading = server.requests[:2]
+                self.assertIn(f"{base}...{head}", self._prompt(review))
+                self.assertIn("<reply>\nPRIVATE first &lt;/reply> response\n</reply>", self._prompt(reading))
+                self.assertEqual([tool["name"] for tool in reading["tools"]], ["StructuredOutput"])
 
     def test_api_failure_is_named_and_retried_unless_nobody_is_signed_in(self):
         def refusal(message):
@@ -3516,8 +3584,8 @@ class RealClaudeCliTests(unittest.TestCase):
                 self.assertEqual(result["findings"], [])
                 self.assertIn(error or "None", str(result["error"]))
                 self.assertEqual(len(server.requests), len(replies))
-                for request in server.requests:  # Both attempts are the full review, not the request for plain JSON.
-                    self.assertNotIn("Return only a JSON array", self._prompt(request))
+                for request in server.requests:  # Both attempts are the full review, not the call that reads a reply.
+                    self.assertNotIn("<reply>", self._prompt(request))
                 for private in ("PRIVATE", server.url.removeprefix("http://")):
                     self.assertNotIn(private, str(log.call_args_list) + output.read_text())
         with self.assertRaisesRegex(ai_review.ClaudeSignInError, r"\(503 auth_unavailable\)"):

@@ -3228,6 +3228,68 @@ class ReviewContextRunReviewerTests(unittest.TestCase):
         self.assertIsNone(fresh_call["stdin"])
 
 
+class PrivateAddressTests(unittest.TestCase):
+    """A failed run posts its error on the PR and logs it. In a public repo, anyone can read both."""
+
+    def test_no_failure_shows_the_gateways_address(self):
+        ip, host = "100.64.0.1:8317", "gateway.internal.test"
+        said = f"Please run /login · check your inference gateway (http://{ip} or {host}). "  # Not a wording we recognize.
+        cut = f"{ip} " + "x" * 787  # The last 800 characters start inside the address.
+        reply = json.dumps({"is_error": True, "subtype": "success", "result": said})
+
+        def exits(code, stdout="", stderr=""):
+            return subprocess.CompletedProcess([], code, stdout, stderr)
+
+        failures = {
+            "claude": [exits(1, reply), exits(0, reply), exits(1, stderr=said + cut)],
+            "codex": [exits(1, stderr=said + cut), subprocess.TimeoutExpired(["codex", "-c", f'base_url="http://{ip}/v1"', host], 720)],
+        }
+        thread = {"finding_id": 7, "seen": 8, "severity": "P1", "title": "Null deref", "body": "cfg may be None.", "posts": []}
+        env = {
+            "INTERNAL_AI_GATEWAY_API_KEY": "k",
+            "INTERNAL_AI_GATEWAY_BASE_URL": f"http://{host}:8317",
+            "AI_REVIEW_CONTEXT": "",
+            "AI_REVIEW_THREADS": json.dumps([thread]),
+        }
+        real_run = subprocess.run
+        for reviewer, command in itertools.product(failures, ("run-reviewer", "check-threads")):
+            for i, failure in enumerate(failures[reviewer]):
+                with self.subTest(reviewer, command=command, failure=i), tempfile.TemporaryDirectory() as tmp:
+                    base, head = two_commit_repo(Path(tmp) / "repo")
+                    args = [command, "--reviewer", reviewer, "--checkout", f"{tmp}/repo", "--base-sha", base, "--head-sha", head]
+                    args += ["--output", f"{tmp}/result.json", *(["--diff-lines", f"{tmp}/diff.json"] if command == "run-reviewer" else [])]
+
+                    def run(cmd, **kwargs):
+                        if cmd[0] != reviewer:
+                            return real_run(cmd, **kwargs)
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+
+                    clock = mock.Mock(monotonic=mock.Mock(side_effect=itertools.count(0, 180)))
+                    with (
+                        mock.patch.dict(os.environ, env),
+                        mock.patch.object(ai_review.subprocess, "run", run),
+                        mock.patch.object(ai_review, "time", clock),
+                        mock.patch("builtins.print") as log,
+                    ):
+                        self.assertEqual(ai_review.main(args), 1)
+                    shown = Path(tmp, "result.json").read_text() + str(log.call_args_list)
+                    self.assertIn("ress>", shown)  # The cut can shorten "<address>" too.
+                    self.assertIsNone(re.search(r"64\.0\.1|gateway\.internal", shown))
+
+    def test_discussion_check_failure_logs_no_address(self):
+        finding = make_finding("P1", "Null deref")
+        context = {"v": 2, "description": {"author": "a", "role": "member", "body": "Accepted."}, "findings": [], "discussions": [], "comments": [], "omitted": 0}
+        with (
+            mock.patch.object(ai_review, "_run_claude_thread_check", side_effect=RuntimeError("no answer from 100.64.0.1:8317")),
+            mock.patch.object(ai_review, "time", mock.Mock(monotonic=mock.Mock(side_effect=itertools.count(0, 180)))),
+            mock.patch("builtins.print") as log,
+        ):
+            self.assertEqual(ai_review.check_against_discussion([finding], context, base_sha=OLD, head_sha=HEAD), {"completed": False})
+        self.assertIn("no answer from <address>", str(log.call_args_list))
+
+
 class UsageLogTests(unittest.TestCase):
     """The log says how many tokens Codex's review used, and nothing else from the session file that says so."""
 

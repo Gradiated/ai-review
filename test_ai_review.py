@@ -340,24 +340,40 @@ class ParserTests(unittest.TestCase):
                     ai_review.parse_claude_output(json.dumps({"result": text}))
                 self.assertNotIn("PRIVATE", str(error.exception))
 
-    def test_text_around_claude_findings_is_accepted_only_if_they_block(self):
+    def test_text_after_claude_findings_or_with_an_empty_list_is_not_accepted_unread(self):
         def block(findings):
             return f"```json\n{json.dumps(findings, indent=2)}\n```"
 
-        finding = {"file": "app.py", "line": 3, "summary": "Login fails.", "failure_scenario": "Any user.", "severity": "important"}
-        for before, after in (("", "\n\nFiles read:\n- app.py"), ("I found 1 issue.\n\n", ""), ("I found 1 issue.\n\n", "\n\nI ran no tests.")):
-            with self.subTest(before=before, after=after):
-                parsed = ai_review.parse_claude_output(json.dumps({"result": before + block([finding]) + after}))
-                self.assertEqual([(f["file"], f["severity"]) for f in parsed["findings"]], [("app.py", "P1")])
+        finding = {"file": "app.py", "line": 3, "summary": "The job failed to run.", "failure_scenario": "Any user.", "severity": "important"}
+        minor = {**finding, "severity": "nit"}
+        for text, severity in ((block([finding]), "P1"), ("I found 1 issue. I ran no tests.\n\n" + block([minor]), "P3")):
+            with self.subTest(text):
+                self.assertEqual([f["severity"] for f in ai_review.parse_claude_output(json.dumps({"result": text}))["findings"]], [severity])
         for text in (
+            block([finding]) + "\n\nFiles read:\n- app.py",  # Accepting this finding later would clear what follows it.
+            block([minor]) + "\n\nLogin fails too. I left it out of the list.",
+            "I found 1 issue.\n\n" + block([minor]) + "\n\nI couldn't open two of the files.",
             "I found no bugs.\n\n" + block([]) + "\n\nI couldn't open two of the files.",
             block([]) + "\n\nLogin fails for every user.",
-            block([finding]) + "\n\n" + block([]),
-            block([{**finding, "severity": "nit"}]) + "\n\nLogin fails too. I left it out of the list.",
-            "I couldn't open two of the files.\n\n" + block([{**finding, "severity": "pre_existing"}]),
+            block([{**finding, "summary": "Login fails."}]) + "\n\n" + block([]),
         ):
-            with self.subTest(text), self.assertRaises(ai_review.ClaudeFormatError):
+            with self.subTest(text), self.assertRaises(ai_review.ClaudeFormatError) as error:
                 ai_review.parse_claude_output(json.dumps({"result": text}))
+            self.assertEqual(error.exception.reply, text)
+
+    def test_failed_reading_of_a_reply_quotes_none_of_it(self):
+        said = json.dumps({"subtype": "success", "is_error": True, "result": "PRIVATE"})
+        for proc in (
+            subprocess.CompletedProcess([], 1, said, ""),
+            subprocess.CompletedProcess([], 0, said, ""),
+            subprocess.CompletedProcess([], -9, said[:-9], "PRIVATE"),
+        ):
+            with self.subTest(proc), mock.patch.object(ai_review.subprocess, "run", return_value=proc):
+                with self.assertRaisesRegex(Exception, "while reading its earlier reply") as error:
+                    ai_review._run_claude(
+                        checkout=Path("."), diff_range="", gateway_url="", api_key="", model="m", effort="high", timeout_s=1, unread_reply="PRIVATE"
+                    )
+                self.assertNotIn("PRIVATE", str(error.exception))
 
     def test_only_the_submitted_verdict_of_an_unreadable_reply_counts(self):
         def parse(verdict, **envelope):
@@ -3511,7 +3527,7 @@ class RealClaudeCliTests(unittest.TestCase):
             ([{"findings": "PRIVATE"}, clean], "completed"),  # The CLI refuses a verdict that doesn't fit, and asks again.
             ([{"completed": False, "findings": []}], "failed"),
             (["[]", "No issues found."], "failed"),  # The CLI asks again for a verdict, but none is submitted.
-            ([{**clean, "PRIVATE": True}] * 5, "failed"),  # The CLI gives up, and its error names what it refused.
+            ([{**clean, "PRIVATE": True}] * 5, "failed"),  # The CLI gives up, and its output names what it refused.
         ):
             with self.subTest(replies), tempfile.TemporaryDirectory() as tmp:
                 repo = Path(tmp) / "repo"

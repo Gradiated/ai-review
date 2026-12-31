@@ -305,23 +305,18 @@ def _raise_claude_api_error(text: Any) -> None:
     raise ClaudeApiError(message)
 
 
-def _raise_claude_exit(proc: subprocess.CompletedProcess) -> None:
-    """Raise what made the Claude CLI exit with an error."""
+def _raise_claude_exit(proc: subprocess.CompletedProcess, *, quote: bool = True) -> None:
+    """Raise what made the Claude CLI exit with an error. Without `quote`, that has none of the CLI's output."""
     try:
         envelope = json.loads(proc.stdout)
     except (TypeError, ValueError):
         envelope = None
     if isinstance(envelope, dict):
         _raise_claude_api_error(envelope.get("result"))
-        if str(envelope.get("subtype")).startswith("error_"):  # The rest can quote a verdict that the CLI refused.
-            raise RuntimeError(f"claude exited with code {proc.returncode}: {envelope['subtype']}")
+    if not quote:
+        raise RuntimeError(f"claude exited with code {proc.returncode} while reading its earlier reply.")
     detail = _without_addresses(proc.stderr or proc.stdout or "").strip()[-800:]
     raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")
-
-
-def _claude_severity(finding: dict[str, Any]) -> str:
-    # Fail closed on unknown severities.
-    return CLAUDE_SEVERITY_MAP.get(str(finding.get("severity") or "").strip().lower(), "P1")
 
 
 def _are_claude_findings(data: Any) -> bool:
@@ -336,12 +331,12 @@ def _claude_findings(text: str) -> list[dict[str, Any]]:
     if CLAUDE_CLEAN_RE.fullmatch(text):
         return []
 
-    prose = ""
+    before = after = ""
     block = text
     if text.count("```") == 2:
         fence = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.I | re.S)
         if fence:
-            prose = (text[: fence.start()] + text[fence.end() :]).strip()
+            before, after = text[: fence.start()].strip(), text[fence.end() :].strip()
             block = fence[1].strip()
     try:
         data = json.loads(block)
@@ -350,14 +345,13 @@ def _claude_findings(text: str) -> list[dict[str, Any]]:
 
     if isinstance(data, dict) and set(data) == {"findings"}:
         data = data["findings"]
-    if _are_claude_findings(data):
-        # Text around the list could name a blocker that the list leaves out, or files that weren't reviewed. That can't
-        # clear a review that blocks anyway.
-        blocks = any(_claude_severity(item) in BLOCKING_SEVERITIES for item in data)
-        if blocks or not prose or CLAUDE_CLEAN_RE.fullmatch(prose):
-            return data
+    prose = f"{before}\n{after}".strip()
+    # Text before findings introduces them. Text after them, or with an empty list, could name a problem that the list
+    # leaves out, or files that weren't reviewed.
+    if _are_claude_findings(data) and ((data and not after) or not prose or CLAUDE_CLEAN_RE.fullmatch(prose)):
+        return data
 
-    if CLAUDE_REFUSAL_RE.search(text):
+    if CLAUDE_REFUSAL_RE.search(prose or text):  # Not in the findings, which can say that a job "failed to run".
         raise ReviewParseError("Claude could not complete review.")
     shape = "array" if isinstance(data, list) else "object" if isinstance(data, dict) else "other"
     raise ClaudeFormatError(f"Unrecognized Claude review format ({shape}, {len(text)} characters).", reply=text)
@@ -393,6 +387,8 @@ def parse_claude_output(raw_stdout: str, repo_root: str = "", *, submitted: bool
     if not isinstance(envelope, dict):
         raise ReviewParseError("Claude JSON envelope is not an object.")
     _raise_claude_api_error(envelope.get("result"))
+    if submitted and envelope.get("is_error"):  # Its text can quote the reply.
+        raise ReviewParseError("Claude reported an error while reading its earlier reply.")
     if envelope.get("is_error"):
         raise ReviewParseError(f"Claude reported an error: {envelope.get('result') or envelope}")
     subtype = envelope.get("subtype")
@@ -408,7 +404,7 @@ def parse_claude_output(raw_stdout: str, repo_root: str = "", *, submitted: bool
     findings: list[dict[str, Any]] = []
     for item in findings_raw:
         raw_sev = str(item.get("severity") or "").strip().lower()
-        severity = _claude_severity(item)
+        severity = CLAUDE_SEVERITY_MAP.get(raw_sev, "P1")  # Fail closed on unknown severities.
         file_path = normalize_path(str(item.get("file") or ""), repo_root=repo_root)
         try:
             line = int(item.get("line") or 0)
@@ -2843,7 +2839,7 @@ def _run_claude(
         env = _claude_env(tmp_home, gateway_url, api_key)
         proc = subprocess.run(cmd, cwd=str(checkout), env=env, input=stdin, capture_output=True, text=True, timeout=timeout_s)
     if proc.returncode != 0:
-        _raise_claude_exit(proc)
+        _raise_claude_exit(proc, quote=not unread_reply)
     return parse_claude_output(proc.stdout, repo_root=str(checkout), submitted=bool(unread_reply))
 
 

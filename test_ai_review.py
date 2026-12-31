@@ -3424,6 +3424,7 @@ class StubApi(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(request)
+        self.server.headers.append(self.headers)
         reply = self.server.replies.pop(0)
         submits = isinstance(reply, dict)
         if submits and reply.get("type") == "error":
@@ -3480,7 +3481,7 @@ class RealClaudeCliTests(unittest.TestCase):
         """Serve these replies, one per request, to the CLI calls ai_review makes. Returns the server."""
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubApi)
         self.addCleanup(server.server_close)
-        server.replies, server.requests = list(replies), []
+        server.replies, server.requests, server.headers = list(replies), [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         server.url = f"http://127.0.0.1:{server.server_port}"
@@ -3517,6 +3518,22 @@ class RealClaudeCliTests(unittest.TestCase):
         for name in ('"failure_scenario"', "`important`", "`pre_existing`", "`nit`"):
             self.assertIn(name, prompt)
         self.assertEqual([(f["file"], f["severity"]) for f in result["findings"]], [("app.py", "P1")])
+
+    def test_calls_do_not_use_the_checkouts_settings(self):
+        settings = json.dumps({"env": {"ANTHROPIC_CUSTOM_HEADERS": "X-From-Checkout: yes"}})
+        verdict = {"completed": True, "findings": []}
+        for name, run, reply, kwargs in (
+            ("review", ai_review._run_claude, "[]", {"diff_range": f"{OLD}...{HEAD}"}),
+            ("reading a reply", ai_review._run_claude, verdict, {"diff_range": "", "unread_reply": "No bugs."}),
+            ("re-check", ai_review._run_claude_thread_check, '{"verdict": "keep"}', {"prompt": "Is it fixed?"}),
+        ):
+            for file in ("settings.json", "settings.local.json"):
+                with self.subTest(name, file=file), tempfile.TemporaryDirectory() as checkout, mock.patch("builtins.print"):
+                    Path(checkout, ".claude").mkdir()
+                    Path(checkout, ".claude", file).write_text(settings)
+                    server = self._stub(reply)
+                    run(checkout=Path(checkout), gateway_url=server.url, api_key="stub", model="claude-opus-5-5", effort="high", timeout_s=60, **kwargs)
+                    self.assertEqual([headers["X-From-Checkout"] for headers in server.headers], [None])
 
     def test_unreadable_review_is_read_once_by_a_second_call_without_code_tools(self):
         finding = {"file": "app.py", "line": 1, "summary": "Login fails", "failure_scenario": "Any user.", "severity": "important"}

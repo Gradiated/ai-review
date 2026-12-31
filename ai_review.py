@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 REVIEWERS = ("claude", "codex")
 REVIEWER_LABELS = {"claude": "Claude", "codex": "Codex"}
@@ -78,6 +79,13 @@ CLAUDE_REFUSAL_RE = re.compile(
     r"(?:cannot review|unable to review|failed to run|authentication failed|invalid api key)",
     re.IGNORECASE,
 )
+# How Claude Code words a failed call to its model API. `/code-review` returns it as the text of a successful reply.
+CLAUDE_API_ERROR_RE = re.compile(
+    r"(?:Failed to authenticate\. )?API Error: "
+    r"(?:(?P<status>[45]\d\d\b(?: auth_unavailable\b)?)|Request rejected \((?P<rejected>[45]\d\d)\)|.*\((?P<errno>E[A-Z]+)\))?"
+    r"|(?P<key>Invalid API key) ·"
+)
+IP_ADDRESS_RE = re.compile(r"(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)(?::\d+)?")  # In JSON, one can follow the "n" of "\n".
 CODEX_CLEAN_RE = re.compile(
     r"(?:patch is correct|"
     r"no (?:major |blocking |genuine |actionable |significant |critical )?"
@@ -235,6 +243,14 @@ class ClaudeFormatError(ReviewParseError):
     """Claude completed the review but its verdict could not be read."""
 
 
+class ClaudeApiError(ReviewParseError):
+    """Claude Code couldn't get an answer from its model API."""
+
+
+class ClaudeSignInError(ClaudeApiError):
+    """The AI gateway has no usable Claude account, so asking again can't help."""
+
+
 class UnconfirmedAcceptance(ReviewParseError):
     """Raised when a re-check reports an acceptance that the thread doesn't bear out."""
 
@@ -259,6 +275,42 @@ def _first_sentence(text: str, limit: int = 100) -> str:
     if len(sentence) <= limit:
         return sentence
     return sentence[: limit - 1].rstrip() + "…"
+
+
+def _without_addresses(error: object) -> str:
+    """An error's text without IP addresses or the gateway's host, since PRs and their logs can be public."""
+    text = IP_ADDRESS_RE.sub("<address>", str(error))
+    host = urlsplit(os.environ.get("INTERNAL_AI_GATEWAY_BASE_URL") or "").hostname
+    return re.sub(re.escape(host), "<address>", text, flags=re.IGNORECASE) if host else text
+
+
+def _raise_claude_api_error(text: Any) -> None:
+    """Raise ClaudeApiError if this reply is Claude Code reporting a failed call to its model API.
+
+    It names only the codes it knows, since the rest can hold internal addresses and PRs can be public.
+    """
+    failure = CLAUDE_API_ERROR_RE.match(text.strip()) if isinstance(text, str) else None
+    if not failure:
+        return
+    code = next(filter(None, failure.groups()), "no error code")
+    message = f"Claude's API call failed ({code})."
+    if code.endswith("auth_unavailable"):
+        raise ClaudeSignInError(
+            f"{message} The AI gateway has no usable Claude account. If this continues, someone has to sign in to it again."
+        )
+    raise ClaudeApiError(message)
+
+
+def _raise_claude_exit(proc: subprocess.CompletedProcess) -> None:
+    """Raise what made the Claude CLI exit with an error."""
+    try:
+        envelope = json.loads(proc.stdout)
+    except (TypeError, ValueError):
+        envelope = None
+    if isinstance(envelope, dict):
+        _raise_claude_api_error(envelope.get("result"))
+    detail = _without_addresses(proc.stderr or proc.stdout or "").strip()[-800:]
+    raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")
 
 
 def _claude_findings(text: str, *, strict: bool) -> list[dict[str, Any]]:
@@ -313,6 +365,7 @@ def parse_claude_output(raw_stdout: str, repo_root: str = "", *, strict: bool = 
 
     if not isinstance(envelope, dict):
         raise ReviewParseError("Claude JSON envelope is not an object.")
+    _raise_claude_api_error(envelope.get("result"))
     if envelope.get("is_error"):
         raise ReviewParseError(f"Claude reported an error: {envelope.get('result') or envelope}")
     subtype = envelope.get("subtype")
@@ -2729,8 +2782,7 @@ If you cannot complete the review, say so instead of returning an array."""
         env = _claude_env(tmp_home, gateway_url, api_key)
         proc = subprocess.run(cmd, cwd=str(checkout), env=env, capture_output=True, text=True, timeout=timeout_s)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[-800:]
-        raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")
+        _raise_claude_exit(proc)
     return parse_claude_output(proc.stdout, repo_root=str(checkout), strict=retry_format)
 
 
@@ -2776,7 +2828,7 @@ def _run_codex(
         raw_out = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
         _log_usage("Codex review", custom_prompt, lambda: _codex_usage(codex_home))
     if proc.returncode != 0:
-        detail = (proc.stderr or raw_out or proc.stdout or "").strip()[-800:]
+        detail = _without_addresses(proc.stderr or raw_out or proc.stdout or "").strip()[-800:]
         raise RuntimeError(f"codex exited with code {proc.returncode}: {detail}")
     return parse_codex_output(raw_out, repo_root=str(checkout))
 
@@ -2819,14 +2871,13 @@ def _run_claude_thread_check(
             cmd, cwd=str(checkout), env=env, input=prompt, capture_output=True, text=True, timeout=timeout_s
         )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[-800:]
-        raise RuntimeError(f"claude exited with code {proc.returncode}: {detail}")
+        _raise_claude_exit(proc)
     try:
         envelope = json.loads(proc.stdout.strip())
     except json.JSONDecodeError as exc:
         raise ReviewParseError(f"Claude JSON envelope could not be decoded: {exc}") from exc
     if not isinstance(envelope, dict) or envelope.get("is_error") or envelope.get("subtype") not in (None, "success"):
-        raise ReviewParseError(f"Claude did not complete the re-check: {str(envelope)[:300]}")
+        raise ReviewParseError(f"Claude did not complete the re-check: {_without_addresses(envelope)[:300]}")
     _log_usage("Claude check", prompt, lambda: {**envelope["usage"], "total_cost_usd": envelope["total_cost_usd"]})
     return _extract_json_object(str(envelope.get("result") or ""), required_key)
 
@@ -2858,7 +2909,7 @@ def _run_codex_thread_check(
         )
         raw_out = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
     if proc.returncode != 0:
-        detail = (proc.stderr or raw_out or proc.stdout or "").strip()[-800:]
+        detail = _without_addresses(proc.stderr or raw_out or proc.stdout or "").strip()[-800:]
         raise RuntimeError(f"codex exited with code {proc.returncode}: {detail}")
     return _extract_json_object(raw_out)
 
@@ -2971,7 +3022,7 @@ def cmd_check_threads(args: argparse.Namespace) -> int:
                     item, "I read a reply here as accepting this finding, but couldn't confirm it, so nothing changes yet."
                 ),
             }
-        return {"finding_id": item["finding_id"], "error": str(last_err)}
+        return {"finding_id": item["finding_id"], "error": _without_addresses(last_err)}
 
     with ThreadPoolExecutor(max_workers=min(3, len(items))) as pool:
         payload["checks"] = list(pool.map(check, items))
@@ -3166,7 +3217,7 @@ def check_against_discussion(
             answer = _run_claude_thread_check(prompt=prompt, required_key="findings", **run_args)
             settled = settle_findings(answer, findings, context)
         except Exception as exc:  # noqa: BLE001 - the review itself is done, so it still posts.
-            print(f"Could not check the findings against the discussion: {exc}", file=sys.stderr)
+            print(f"Could not check the findings against the discussion: {_without_addresses(exc)}", file=sys.stderr)
             # Only a quick failure is retried, as in cmd_check_threads.
             if attempt or time.monotonic() - start >= 45 or isinstance(exc, subprocess.TimeoutExpired):
                 break
@@ -3339,8 +3390,11 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
                 if attempt == 0 and isinstance(exc, ClaudeFormatError):
                     print(f"{exc} Retrying Claude once with explicit JSON instructions.", file=sys.stderr)
                     continue
-                if attempt == 0 and elapsed < 45 and not isinstance(exc, subprocess.TimeoutExpired):
-                    print(f"{reviewer} attempt 1 failed quickly ({exc}); retrying in 5s...", file=sys.stderr)
+                if isinstance(exc, ClaudeSignInError):
+                    break
+                quick = elapsed < 45 and not isinstance(exc, subprocess.TimeoutExpired)
+                if attempt == 0 and (quick or isinstance(exc, ClaudeApiError)):
+                    print(f"{reviewer} attempt 1 failed ({_without_addresses(exc)}); retrying in 5s...", file=sys.stderr)
                     time.sleep(5)
                     continue
                 break
@@ -3362,8 +3416,8 @@ def cmd_run_reviewer(args: argparse.Namespace) -> int:
             )
     except Exception as exc:  # noqa: BLE001
         result_payload["status"] = "failed"
-        result_payload["error"] = str(exc)
-        print(f"{reviewer} review failed: {exc}", file=sys.stderr)
+        result_payload["error"] = _without_addresses(exc)
+        print(f"{reviewer} review failed: {result_payload['error']}", file=sys.stderr)
         output_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
         return 1
 
